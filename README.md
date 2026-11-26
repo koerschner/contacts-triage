@@ -3,7 +3,7 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 >
 > Swipe through every contact on your Mac and decide who stays. Each card shows when you last talked, what was said and on which app (iMessage, SMS, WhatsApp, calls). Keep the live ones and send them a text in the same keystroke, delete the dead ones, and fix names and numbers as you go.
 >
-> https://github.com/koerschner/contacts-triage/raw/main/demo.mp4
+> Demo video: https://contacts-triage.vercel.app/demo.mp4
 >
 > ## Run it
 >
