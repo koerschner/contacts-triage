@@ -7,13 +7,15 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 >
 > ## Run it
 >
+> **On an iPhone (or any browser):** open https://contacts-triage.vercel.app, export your contacts from the Contacts app (Lists, press and hold All Contacts, Export, Save to Files) and pick the file. It's parsed in your browser and never uploaded. There's also a demo deck.
+>
+> **On a Mac, with your message history:**
+>
 > ```sh
-> git clone https://github.com/koerschner/contacts-triage && cd contacts-triage
-> python3 triage.py --demo                          # try it on made-up contacts first
-> python3 triage.py --message "Happy Thanksgiving!" # your real contacts
+> mkdir contacts-triage && cd contacts-triage && curl -fsSLO https://contacts-triage.vercel.app/triage.py -O https://contacts-triage.vercel.app/index.html && python3 triage.py
 > ```
 >
-> It needs a Mac and nothing else (the Python that ships with macOS is enough). Give your terminal Full Disk Access first (System Settings > Privacy & Security > Full Disk Access), because Messages and Contacts are protected.
+> It needs nothing beyond the Python that ships with macOS. Give your terminal Full Disk Access first (System Settings > Privacy & Security > Full Disk Access), because Messages and Contacts are protected. Add `--phone` to swipe from your phone over the same Wi-Fi, and `--message "Hi!"` to change the default text.
 >
 > ## Keys
 >
@@ -28,11 +30,11 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 > | Z | undo |
 > | R | review the lists |
 >
-> On a phone, open the same page (for example over Tailscale, with `TRIAGE_HOST=0.0.0.0` if you trust your network) and swipe the card: right keeps and texts, left deletes, or use the buttons. "Send now from this phone" opens your own Messages app with the text filled in.
+> On a phone, swipe the card right to keep and text, left to delete, or use the buttons. "Send now from this phone" opens your Messages app with the text filled in.
 >
 > ## Nothing happens until you say so
 >
-> Swiping only records decisions in `~/.contacts-triage/`. When you're done, look at the plan and then run it:
+> On the Mac, swiping only records decisions in `~/.contacts-triage/`. When you're done, look at the plan and then run it:
 >
 > ```sh
 > python3 triage.py apply                                          # dry run: every text and every deletion
@@ -43,7 +45,7 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 >
 > ## Privacy
 >
-> Everything runs on your Mac. The app listens on 127.0.0.1 only (unless you set TRIAGE_HOST), makes no network calls and sends no data anywhere. The scan only reads your databases; the only writes are the edits, texts and deletions you choose.
+> The website is static: your contacts file is read in the browser and never uploaded. The Mac app runs on your Mac. The app listens on 127.0.0.1 only (and on your Wi-Fi with `--phone`), makes no network calls and sends no data anywhere. The scan only reads your databases; the only writes are the edits, texts and deletions you choose.
 >
 > ## How "live" is decided
 >

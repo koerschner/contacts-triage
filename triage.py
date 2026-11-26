@@ -3,7 +3,7 @@
 
   python3 triage.py                      scan your Mac and open the swipe app at http://127.0.0.1:4191
   python3 triage.py --message "Hi!"      same, with a different default text
-  python3 triage.py --demo               try it on made-up contacts (nothing on your Mac is read or changed)
+  python3 triage.py --phone              also open it on your phone over this Wi-Fi
   python3 triage.py apply                dry run: print every text it would send and every contact it would delete
   python3 triage.py apply --execute --confirm "SEND 12 DELETE 340"   really do it (the counts must match the dry run)
 
@@ -11,7 +11,7 @@ Everything stays on your Mac. The scan only reads Contacts, Messages (iMessage/S
 call history. Swiping only records decisions. Nothing is sent or deleted until you run `apply --execute`,
 which first saves a vCard backup of every contact. No dependencies beyond the Python that ships with macOS.
 """
-import collections, datetime, glob, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, webbrowser
+import collections, datetime, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -214,6 +214,10 @@ def save_dec(d):
     with open(tmp, 'w') as f: json.dump(d, f, ensure_ascii=False, indent=1)
     os.replace(tmp, path('decisions.json'))
 
+def page():
+    """index.html, marked so it loads this Mac's data instead of showing the public landing page."""
+    return open(os.path.join(HERE, 'index.html'), 'rb').read().replace(b'<body>', b'<body data-runner>', 1)
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def out(self, body, ctype='application/json', code=200):
@@ -222,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(b))); self.send_header('Cache-Control', 'no-store'); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         p = self.path.split('?')[0]
-        if p == '/': self.out(open(os.path.join(HERE, 'index.html'), 'rb').read(), 'text/html')
+        if p == '/': self.out(page(), 'text/html')
         elif p == '/api/cards': self.out(open(path('cards.json'), 'rb').read())
         elif p == '/api/decisions':
             with lock: self.out(load_dec())
@@ -250,9 +254,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.load(open(path('cards.json')))
                 card = next((c for c in data['cards'] if c['id'] == b['id']), None)
                 if not card: return self.out({'error': 'no such card'}, code=404)
-                if not data.get('demo'):
-                    ok, err = edit_contact(b['id'], b['changes'])
-                    if not ok: return self.out({'error': err[-300:]}, code=500)
+                ok, err = edit_contact(b['id'], b['changes'])
+                if not ok: return self.out({'error': err[-300:]}, code=500)
                 update_card(card, b['changes'])
                 json.dump(data, open(path('cards.json'), 'w'), ensure_ascii=False)
                 return self.out({'card': card})
@@ -261,11 +264,15 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(cards, message):
     os.makedirs(STATE, exist_ok=True)
-    json.dump(dict(generated=datetime.datetime.now().isoformat(timespec='seconds'), message=message, demo='--demo' in ARGS, cards=cards),
+    json.dump(dict(generated=datetime.datetime.now().isoformat(timespec='seconds'), message=message, cards=cards),
               open(path('cards.json'), 'w'), ensure_ascii=False)
     url = 'http://127.0.0.1:%d' % PORT
-    srv = ThreadingHTTPServer((os.environ.get('TRIAGE_HOST') or '127.0.0.1', PORT), Handler)   # set TRIAGE_HOST to reach it from your phone
+    srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
     print('Open %s  (Ctrl-C to stop; your swipes are saved in %s)' % (url, STATE), flush=True)
+    if '--phone' in ARGS:   # also serve on this Wi-Fi so a phone can swipe; anyone on the network could open it
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('8.8.8.8', 80)); ip = s.getsockname()[0]; s.close()
+        lan = ThreadingHTTPServer((ip, PORT), Handler); threading.Thread(target=lan.serve_forever, daemon=True).start()
+        print('On your phone (same Wi-Fi): http://%s:%d' % (ip, PORT), flush=True)
     if '--no-open' not in ARGS: threading.Timer(.5, lambda: webbrowser.open(url)).start()
     try: srv.serve_forever()
     except KeyboardInterrupt: print('\nStopped. Run `python3 triage.py apply` to see the plan.')
@@ -356,7 +363,6 @@ def apply():
     if '--execute' not in ARGS:
         print('\nDRY RUN: nothing was sent or deleted.\nTo do it:  python3 triage.py apply --execute --confirm "%s"' % phrase); return
     if opt('--confirm') != phrase: sys.exit('\nRefused: pass --confirm "%s" (the counts must match this plan).' % phrase)
-    if data.get('demo'): sys.exit('\nThis is demo data: nothing to send or delete.')
     if deletes:
         f = os.path.join(HOME, 'Documents', 'contacts-backup-%s.vcf' % time.strftime('%Y-%m-%d-%H%M%S'))
         ok, err = osa(BACKUP, f)
@@ -375,43 +381,8 @@ def apply():
         ok, detail = osa(DELETE, c['id']); record('delete', c, ok, detail)
     print('\nDone. Log: %s' % log)
 
-# ---------------------------------------------------------------- demo data
-def demo():
-    now = time.time(); D = 86400
-    def th(channel, handle, msgs):
-        ms = [dict(d=iso(now - a * D), me=me, t=t) for a, me, t in msgs]
-        return dict(channel=channel, handle=handle, count=len(msgs) * 37, sent=len(msgs) * 19, received=len(msgs) * 18,
-                    first=iso(now - 2400 * D), last=ms[-1]['d'], last_ts=now - msgs[-1][0] * D, last_from_me=msgs[-1][1], recent=ms)
-    P = [  # name, org, phone, cls, days since last, thread
-        ('Maya Chen', '', '+14155550123', 'live', 3, th('iMessage', '+14155550123', [(9, False, 'are we still on for pie on thursday?'), (8, True, 'obviously. bringing the pecan one'), (3, False, 'see you there!!')])),
-        ('Dev Patel', 'Lattice', '+16505550188', 'live', 21, th('iMessage', '+16505550188', [(40, True, 'congrats on the launch man'), (21, False, 'thank you!! drinks soon')])),
-        ('Grandma Rose', '', '+15035550142', 'live', 6, th('SMS', '+15035550142', [(6, False, 'Call me when you land sweetheart')])),
-        ('Jordan (Airbnb host)', '', '+13105550177', 'warm', 260, th('iMessage', '+13105550177', [(262, True, 'Checked out, thanks for everything!'), (260, False, 'Safe travels!')])),
-        ('Sam Okafor', '', '+12125550164', 'warm', 400, th('WhatsApp', '+12125550164', [(430, False, 'you around for the reunion?'), (400, True, "can't make it, next time for sure")])),
-        ('Plumber - Mike', 'Mike\u2019s Plumbing', '+15125550111', 'stale', 1100, th('SMS', '+15125550111', [(1100, False, 'On my way, 15 min')])),
-        ('Tinder Alex', '', '+17185550190', 'dead', 2900, th('iMessage', '+17185550190', [(2900, True, 'hey! this is alex from the app')])),
-        ('Brian Work', 'Initech', '+14085550102', 'dead', 3300, th('SMS', '+14085550102', [(3300, False, 'Can you cover my shift Saturday?')])),
-        ('Dentist', 'Smile Dental', '+15125550199', 'dead', None, None),
-        ('Unknown Guy Party', '', '+19175550133', 'dead', None, None),
-    ]
-    cards = []
-    for i, (name, org, phone, cls, days, t) in enumerate(P):
-        k = 'wa' if t and t['channel'] == 'WhatsApp' else 'im'
-        if days is None: s = 'No messages or calls found with this person.'
-        else:
-            m = t['recent'][-1]
-            s = 'Last %s %s on %s: \u201c%s\u201d \u00b7 %d messages since %s' % ('you wrote' if m['me'] else 'they wrote', ago(now - days * D), t['channel'], m['t'], t['count'], t['first'][:4])
-        first, _, last_name = name.partition(' ') if not org or ' ' in name else (name, '', '')
-        cards.append(dict(id='demo-%d' % i, name=name, first_name=first, last_name=last_name, org=org, job='', company=False, phones=[dict(number=phone, label='mobile')], emails=[], note='',
-                          birthday=None, cls=cls, kind='business' if org and cls != 'live' and 'Plumb' in name or name == 'Dentist' else 'person',
-                          summary=s, to=dict(handle=phone, service=t['channel'] if t and k == 'im' else 'auto'),
-                          last=dict(ts=now - days * D, channel=t['channel']) if days else None, threads={k: t} if t else {}, calls=None))
-    return cards
-
 if __name__ == '__main__':
     if ARGS[:1] == ['apply']: apply()
-    elif '--demo' in ARGS:
-        STATE = tempfile.mkdtemp(prefix='contacts-triage-demo-'); serve(demo(), opt('--message', 'Happy Thanksgiving!'))
     else:
         if sys.platform != 'darwin': sys.exit('This reads macOS Contacts and Messages, so it only runs on a Mac.')
         serve(scan(), opt('--message', 'Happy holidays!'))
