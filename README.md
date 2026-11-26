@@ -28,6 +28,8 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 > | Z | undo |
 > | R | review the lists |
 >
+> On a phone, open the same page (for example over Tailscale, with `TRIAGE_HOST=0.0.0.0` if you trust your network) and swipe the card: right keeps and texts, left deletes, or use the buttons. "Send now from this phone" opens your own Messages app with the text filled in.
+>
 > ## Nothing happens until you say so
 >
 > Swiping only records decisions in `~/.contacts-triage/`. When you're done, look at the plan and then run it:
@@ -41,7 +43,7 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 >
 > ## Privacy
 >
-> Everything runs on your Mac. The app listens on 127.0.0.1 only, makes no network calls and sends no data anywhere. The scan only reads your databases; the only writes are the edits, texts and deletions you choose.
+> Everything runs on your Mac. The app listens on 127.0.0.1 only (unless you set TRIAGE_HOST), makes no network calls and sends no data anywhere. The scan only reads your databases; the only writes are the edits, texts and deletions you choose.
 >
 > ## How "live" is decided
 >

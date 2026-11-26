@@ -264,7 +264,7 @@ def serve(cards, message):
     json.dump(dict(generated=datetime.datetime.now().isoformat(timespec='seconds'), message=message, demo='--demo' in ARGS, cards=cards),
               open(path('cards.json'), 'w'), ensure_ascii=False)
     url = 'http://127.0.0.1:%d' % PORT
-    srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    srv = ThreadingHTTPServer((os.environ.get('TRIAGE_HOST') or '127.0.0.1', PORT), Handler)   # set TRIAGE_HOST to reach it from your phone
     print('Open %s  (Ctrl-C to stop; your swipes are saved in %s)' % (url, STATE), flush=True)
     if '--no-open' not in ARGS: threading.Timer(.5, lambda: webbrowser.open(url)).start()
     try: srv.serve_forever()
