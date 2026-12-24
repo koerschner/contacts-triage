@@ -1,4 +1,6 @@
 class ContactsTriage < Formula
+  include Language::Python::Shebang
+
   desc "Swipe through your Mac contacts: text the live ones, delete the dead ones"
   homepage "https://github.com/koerschner/contacts-triage"
   url "https://github.com/koerschner/contacts-triage.git",
