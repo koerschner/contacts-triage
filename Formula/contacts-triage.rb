@@ -6,7 +6,6 @@ class ContactsTriage < Formula
   url "https://github.com/koerschner/contacts-triage.git",
       tag:      "v0.2.0",
       revision: "8926348995c281531147d2fcc061e179ef31b761"
-  
 
   depends_on :macos
   depends_on "python@3.15"

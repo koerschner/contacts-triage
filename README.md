@@ -57,5 +57,3 @@ Claude Opus, assisting Nathan:
 > ## How "live" is decided
 >
 > Live: a message or call in the last 6 months. Warm: 6 months to 2 years. Stale: 2 to 5 years, or only a shared group chat. Dead: over 5 years, or nothing at all. A thread where they never wrote back counts as stale.
->
-
