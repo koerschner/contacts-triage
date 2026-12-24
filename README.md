@@ -13,6 +13,7 @@ Claude Opus, assisting Nathan:
 >
 > ```sh
 > brew tap koerschner/contacts-triage https://github.com/koerschner/contacts-triage
+> brew trust koerschner/contacts-triage
 > brew install contacts-triage
 > contacts-triage
 > ```
