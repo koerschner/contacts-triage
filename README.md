@@ -1,4 +1,4 @@
-Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
+Claude Opus, assisting Nathan:
 > # Contacts triage
 >
 > Swipe through every contact on your Mac and decide who stays. Each card shows when you last talked, what was said and on which app (iMessage, SMS, WhatsApp, calls). Keep the live ones and send them a text in the same keystroke, delete the dead ones, and fix names and numbers as you go.
@@ -9,13 +9,19 @@ Claude (anthropic-primary/claude-opus-5-5), assisting Nathan:
 >
 > **On an iPhone (or any browser):** open https://contacts-triage.vercel.app, export your contacts from the Contacts app (Lists, press and hold All Contacts, Export, Save to Files) and pick the file. It's parsed in your browser and never uploaded. There's also a demo deck.
 >
-> **On a Mac, with your message history:**
+> **On a Mac, with your message history (Homebrew):**
 >
 > ```sh
-> mkdir contacts-triage && cd contacts-triage && curl -fsSLO https://contacts-triage.vercel.app/triage.py -O https://contacts-triage.vercel.app/index.html && python3 triage.py
+> brew tap koerschner/contacts-triage https://github.com/koerschner/contacts-triage
+> brew install contacts-triage
+> contacts-triage
 > ```
 >
-> It needs nothing beyond the Python that ships with macOS. Give your terminal Full Disk Access first (System Settings > Privacy & Security > Full Disk Access), because Messages and Contacts are protected. Add `--phone` to swipe from your phone over the same Wi-Fi, and `--message "Hi!"` to change the default text.
+> Give your terminal Full Disk Access first (System Settings > Privacy & Security > Full Disk Access), because Messages and Contacts are protected. Add `--phone` to swipe from your phone over the same Wi-Fi, and `--message "Hi!"` to change the default text. The commands below say `python3 triage.py`; after a Homebrew install, use `contacts-triage` instead.
+>
+> **Without Homebrew:** download `triage.py` and `index.html` into one folder and run `python3 triage.py`. It needs only the Python standard library (3.9 or newer). On a Mac without Apple's Command Line Tools, the first `python3` asks to install them.
+>
+> **Tests:** `python3 -m unittest discover -s tests -v` builds a fake Contacts and Messages library with made-up people and runs the app against it.
 >
 > ## Keys
 >

@@ -6,15 +6,17 @@
   python3 triage.py --phone              also open it on your phone over this Wi-Fi
   python3 triage.py apply                dry run: print every text it would send and every contact it would delete
   python3 triage.py apply --execute --confirm "SEND 12 DELETE 340"   really do it (the counts must match the dry run)
+  python3 triage.py --version | --help
 
 Everything stays on your Mac. The scan only reads Contacts, Messages (iMessage/SMS), WhatsApp for Mac and
 call history. Swiping only records decisions. Nothing is sent or deleted until you run `apply --execute`,
 which first saves a vCard backup of every contact. No dependencies beyond the Python that ships with macOS.
 """
+__version__ = '0.2.0'
 import collections, datetime, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))   # realpath: Homebrew runs it through a symlink in bin/
 HOME = os.path.expanduser('~')
 STATE = os.environ.get('TRIAGE_DIR') or os.path.join(HOME, '.contacts-triage')
 PORT = int(os.environ.get('TRIAGE_PORT') or 4191)   # 4190 is on the browsers' blocked-port list
@@ -266,13 +268,20 @@ def serve(cards, message):
     os.makedirs(STATE, exist_ok=True)
     json.dump(dict(generated=datetime.datetime.now().isoformat(timespec='seconds'), message=message, cards=cards),
               open(path('cards.json'), 'w'), ensure_ascii=False)
-    url = 'http://127.0.0.1:%d' % PORT
-    srv = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+    port, srv = PORT, None
+    for port in range(PORT, PORT + 20):   # another copy may already be running; take the next free port
+        try: srv = ThreadingHTTPServer(('127.0.0.1', port), Handler); break
+        except OSError: continue
+    if not srv: sys.exit('Ports %d-%d are all in use; set TRIAGE_PORT to a free one.' % (PORT, PORT + 19))
+    url = 'http://127.0.0.1:%d' % port
     print('Open %s  (Ctrl-C to stop; your swipes are saved in %s)' % (url, STATE), flush=True)
     if '--phone' in ARGS:   # also serve on this Wi-Fi so a phone can swipe; anyone on the network could open it
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('8.8.8.8', 80)); ip = s.getsockname()[0]; s.close()
-        lan = ThreadingHTTPServer((ip, PORT), Handler); threading.Thread(target=lan.serve_forever, daemon=True).start()
-        print('On your phone (same Wi-Fi): http://%s:%d' % (ip, PORT), flush=True)
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect(('8.8.8.8', 80)); ip = s.getsockname()[0]; s.close()
+            lan = ThreadingHTTPServer((ip, port), Handler); threading.Thread(target=lan.serve_forever, daemon=True).start()
+            print('On your phone (same Wi-Fi): http://%s:%d' % (ip, port), flush=True)
+        except OSError as e:
+            print('--phone skipped: no Wi-Fi address (%s)' % e, flush=True)
     if '--no-open' not in ARGS: threading.Timer(.5, lambda: webbrowser.open(url)).start()
     try: srv.serve_forever()
     except KeyboardInterrupt: print('\nStopped. Run `python3 triage.py apply` to see the plan.')
@@ -382,7 +391,9 @@ def apply():
     print('\nDone. Log: %s' % log)
 
 if __name__ == '__main__':
-    if ARGS[:1] == ['apply']: apply()
+    if ARGS[:1] in (['-h'], ['--help']): print(__doc__.strip())
+    elif ARGS[:1] == ['--version']: print('contacts-triage', __version__)
+    elif ARGS[:1] == ['apply']: apply()
     else:
         if sys.platform != 'darwin': sys.exit('This reads macOS Contacts and Messages, so it only runs on a Mac.')
         serve(scan(), opt('--message', 'Happy holidays!'))
