@@ -14,6 +14,7 @@ class ContactsTriage < Formula
   def install
     libexec.install "triage.py", "index.html"
     rewrite_shebang detected_python_shebang, libexec/"triage.py"
+    chmod 0755, libexec/"triage.py"
     bin.install_symlink libexec/"triage.py" => "contacts-triage"
     pkgshare.install "tests"
   end
