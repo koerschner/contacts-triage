@@ -30,6 +30,6 @@ class ContactsTriage < Formula
   test do
     assert_match "contacts-triage #{version}", shell_output("#{bin}/contacts-triage --version")
     ENV["TRIAGE_BIN"] = bin/"contacts-triage"
-    system Formula["python@3.15"].opt_bin/"python3.15", "-m", "unittest", "discover", "-s", pkgshare/"tests", "-v"
+    system formula_opt_bin("python@3.15")/"python3.15", "-m", "unittest", "discover", "-s", pkgshare/"tests", "-v"
   end
 end
