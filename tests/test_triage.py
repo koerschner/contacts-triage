@@ -104,3 +104,18 @@ class Smoke(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+APP_BIN = os.path.join(ROOT, 'mac/build/Contacts Triage.app/Contents/MacOS/ContactsTriage')
+
+
+@unittest.skipUnless(os.path.exists(APP_BIN), 'Mac app not built (mac/build.sh)')
+class AppSmoke(unittest.TestCase):
+    """Runs the built Mac app's --scan mode on this Mac's real contacts (read-only) and checks it reports counts."""
+    def test_scan(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([APP_BIN, '--scan'], env=dict(os.environ, TRIAGE_DIR=d), capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertRegex(r.stdout, r'^\d+ contacts: \d+ live, \d+ warm, \d+ stale, \d+ dead')
+            self.assertIn('DELETE 0 contacts', r.stdout)
+            self.assertTrue(json.load(open(os.path.join(d, 'cards.json')))['cards'])

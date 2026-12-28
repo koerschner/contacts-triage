@@ -1,0 +1,654 @@
+// Contacts Triage.app: the Mac app version of triage.py. It shows the same page (index.html) in a window, reads
+// Contacts through Apple's Contacts framework (so macOS asks for Contacts permission), reads Messages, WhatsApp and
+// call history read-only when it has Full Disk Access, and only sends or deletes after a native confirmation.
+// Decisions live in ~/Library/Application Support/Contacts Triage/ in the same format as triage.py.
+import Cocoa
+import Contacts
+import SQLite3
+import WebKit
+
+let APPLE = 978307200.0
+let YEAR = 365.25 * 86400
+let fm = FileManager.default
+let HOME = NSHomeDirectory()
+let STATE = ProcessInfo.processInfo.environment["TRIAGE_DIR"] ?? HOME + "/Library/Application Support/Contacts Triage"
+let DEFAULT_MESSAGE = "Happy holidays!"
+let store = CNContactStore()
+
+// MARK: - small helpers
+
+typealias J = [String: Any]
+
+func num(_ v: Any?) -> Double? {
+    if let i = v as? Int64 { return Double(i) }
+    if let d = v as? Double { return d }
+    if let s = v as? String { return Double(s) }
+    return nil
+}
+func str(_ v: Any?) -> String? {
+    if let s = v as? String { return s }
+    if let d = v as? Data { return String(decoding: d, as: UTF8.self) }
+    return nil
+}
+func nphone(_ s: String?) -> String {
+    var d = (s ?? "").filter(\.isNumber).filter(\.isASCII)
+    if d.count == 11 && d.first == "1" { d.removeFirst() }
+    return d.count >= 10 ? String(d.suffix(10)) : d
+}
+let dayFmt: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX"); return f }()
+func iso(_ ts: Double?) -> String? { ts.map { dayFmt.string(from: Date(timeIntervalSince1970: $0)) } }
+func clean(_ t: String?) -> String {
+    (t ?? "").replacingOccurrences(of: "\u{fffc}", with: "[attachment]")
+        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression).trimmingCharacters(in: .whitespaces)
+}
+func ago(_ ts: Double) -> String {
+    let d = (Date().timeIntervalSince1970 - ts) / 86400
+    if d < 1 { return "today" }
+    if d < 2 { return "yesterday" }
+    if d < 45 { return "\(Int(d.rounded())) days ago" }
+    if d < 330 { return "\(Int((d / 30.4).rounded())) months ago" }
+    let y = d / 365.25
+    return y < 2 ? String(format: "%.1f years ago", y) : "\(Int(y.rounded())) years ago"
+}
+func prefix(_ s: String, _ n: Int) -> String { String(s.prefix(n)) }
+func json(_ v: Any) -> Data { (try? JSONSerialization.data(withJSONObject: v, options: [])) ?? Data("{}".utf8) }
+func readJSON(_ path: String) -> J? {
+    guard let d = fm.contents(atPath: path) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: d)) as? J
+}
+func path(_ name: String) -> String { STATE + "/" + name }
+func writeAtomic(_ data: Data, _ p: String) { try? data.write(to: URL(fileURLWithPath: p), options: .atomic) }
+
+/// Newer Messages rows keep the text only inside attributedBody (a typedstream); pull the string out.
+func body(_ text: String?, _ blob: Data?) -> String {
+    if let t = text, !t.isEmpty { return t }
+    guard let b = blob, let r0 = b.range(of: Data("NSString".utf8)) else { return "" }
+    var r = b.subdata(in: r0.upperBound..<b.endIndex)
+    guard let j = r.firstIndex(of: UInt8(ascii: "+")), j + 1 < r.endIndex else { return "" }
+    r = r.subdata(in: (j + 1)..<r.endIndex)
+    let bytes = [UInt8](r)
+    guard !bytes.isEmpty else { return "" }
+    var n = 0, start = 1
+    if bytes[0] == 0x81, bytes.count >= 3 { n = Int(bytes[1]) | Int(bytes[2]) << 8; start = 3 }
+    else if bytes[0] == 0x82, bytes.count >= 5 { n = Int(bytes[1]) | Int(bytes[2]) << 8 | Int(bytes[3]) << 16 | Int(bytes[4]) << 24; start = 5 }
+    else { n = Int(bytes[0]) }
+    let end = min(bytes.count, start + n)
+    return String(decoding: bytes[start..<end], as: UTF8.self)
+}
+
+// MARK: - read-only SQLite
+
+struct NoAccess: Error { let message: String }
+
+final class DB {
+    var h: OpaquePointer?
+    init(_ p: String) throws {
+        guard fm.fileExists(atPath: p) else { throw NoAccess(message: "missing") }
+        if sqlite3_open_v2(p, &h, SQLITE_OPEN_READONLY, nil) != SQLITE_OK {
+            defer { sqlite3_close(h) }
+            throw NoAccess(message: String(cString: sqlite3_errmsg(h)))
+        }
+    }
+    deinit { sqlite3_close(h) }
+    func rows(_ sql: String) throws -> [J] {
+        var st: OpaquePointer?
+        guard sqlite3_prepare_v2(h, sql, -1, &st, nil) == SQLITE_OK else { throw NoAccess(message: String(cString: sqlite3_errmsg(h))) }
+        defer { sqlite3_finalize(st) }
+        var out: [J] = []
+        while true {
+            let rc = sqlite3_step(st)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw NoAccess(message: String(cString: sqlite3_errmsg(h))) }
+            var row = J()
+            for i in 0..<sqlite3_column_count(st) {
+                let name = String(cString: sqlite3_column_name(st, i))
+                switch sqlite3_column_type(st, i) {
+                case SQLITE_INTEGER: row[name] = sqlite3_column_int64(st, i)
+                case SQLITE_FLOAT: row[name] = sqlite3_column_double(st, i)
+                case SQLITE_TEXT: row[name] = String(cString: sqlite3_column_text(st, i))
+                case SQLITE_BLOB:
+                    let n = Int(sqlite3_column_bytes(st, i))
+                    row[name] = n > 0 ? Data(bytes: sqlite3_column_blob(st, i), count: n) : Data()
+                default: break
+                }
+            }
+            out.append(row)
+        }
+        return out
+    }
+}
+
+// MARK: - scan
+
+let fetchKeys: [CNKeyDescriptor] = [CNContactIdentifierKey, CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey,
+    CNContactOrganizationNameKey, CNContactNicknameKey, CNContactJobTitleKey, CNContactTypeKey, CNContactPhoneNumbersKey,
+    CNContactEmailAddressesKey, CNContactBirthdayKey].map { $0 as CNKeyDescriptor }
+
+func label(_ l: String?) -> String { l.map { CNLabeledValue<NSString>.localizedString(forLabel: $0).lowercased() } ?? "" }
+
+var historyAvailable = true
+
+func scan() throws -> [J] {
+    var people: [J] = []
+    let req = CNContactFetchRequest(keysToFetch: fetchKeys)
+    req.unifyResults = false   // one card per stored record, so a delete removes exactly that record
+    try store.enumerateContacts(with: req) { c, _ in
+        let name = [c.givenName, c.middleName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+        var bday: String? = nil
+        if let b = c.birthday, let m = b.month, let d = b.day {
+            bday = b.year.map { String(format: "%04d-%02d-%02d", $0, m, d) } ?? String(format: "--%02d-%02d", m, d)
+        }
+        people.append([
+            "id": c.identifier,
+            "name": !name.isEmpty ? name : (!c.organizationName.isEmpty ? c.organizationName : (!c.nickname.isEmpty ? c.nickname : "(no name)")),
+            "org": c.organizationName, "first_name": c.givenName, "last_name": c.familyName, "job": c.jobTitle,
+            "company": c.contactType == .organization,
+            "phones": c.phoneNumbers.map { ["number": $0.value.stringValue, "label": label($0.label)] },
+            "emails": c.emailAddresses.map { ($0.value as String).trimmingCharacters(in: .whitespaces) },
+            "note": "", "birthday": bday as Any,
+        ])
+    }
+    var byPhone = [String: [String]](), byEmail = [String: [String]](), byName = [String: [String]]()
+    for c in people {
+        let id = c["id"] as! String
+        for p in c["phones"] as! [J] { let n = nphone(p["number"] as? String); if !n.isEmpty { byPhone[n, default: []].append(id) } }
+        for e in c["emails"] as! [String] { byEmail[e.lowercased(), default: []].append(id) }
+        byName[(c["name"] as! String).lowercased(), default: []].append(id)
+    }
+    func owners(_ h: String?) -> [String] {
+        let h = (h ?? "").trimmingCharacters(in: .whitespaces)
+        return h.contains("@") ? byEmail[h.lowercased()] ?? [] : byPhone[nphone(h)] ?? []
+    }
+    // channel -> contact id -> [(ts, fromMe, text, handle)]
+    var threads: [String: [String: [(Double, Bool, String, String)]]] = ["im": [:], "wa": [:]]
+    var groupLast = [String: Double]()
+    var svc = [String: String]()
+
+    // iMessage / SMS (needs Full Disk Access)
+    historyAvailable = true
+    do {
+        let im = try DB(HOME + "/Library/Messages/chat.db")
+        var chats = [Int64: J]()
+        for r in try im.rows("select ROWID, chat_identifier, style from chat") { chats[r["ROWID"] as! Int64] = r }
+        var handles = [Int64: String]()
+        for r in try im.rows("select ROWID, id from handle") { handles[r["ROWID"] as! Int64] = str(r["id"]) }
+        let msgs = try im.rows("""
+            select m.date, m.is_from_me, m.text, m.attributedBody, m.service, m.associated_message_type amt,
+            m.handle_id, m.cache_has_attachments att, j.chat_id from message m join chat_message_join j on j.message_id=m.ROWID
+            where m.item_type=0
+            """)
+        for r in msgs {
+            guard let cid = r["chat_id"] as? Int64, let ch = chats[cid], let date = num(r["date"]) else { continue }
+            let ts = (date > 1e12 ? date / 1e9 : date) + APPLE
+            let fromMe = (num(r["is_from_me"]) ?? 0) != 0
+            if (num(ch["style"]) ?? 0) == 45 {
+                let amt = (num(r["amt"]) ?? 0) != 0
+                var t = ""
+                if !amt { t = clean(body(str(r["text"]), r["attributedBody"] as? Data)); if t.isEmpty && (num(r["att"]) ?? 0) != 0 { t = "[attachment]" } }
+                let ident = str(ch["chat_identifier"]) ?? ""
+                for o in owners(ident) { threads["im"]![o, default: []].append((ts, fromMe, t, ident)); svc[o] = str(r["service"]) ?? "iMessage" }
+            } else if !fromMe, let hid = r["handle_id"] as? Int64 {
+                for o in owners(handles[hid]) { groupLast[o] = max(groupLast[o] ?? 0, ts) }
+            }
+        }
+    } catch { historyAvailable = false }
+
+    // WhatsApp for Mac (optional)
+    if let wa = try? DB(HOME + "/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite") {
+        func waOwners(_ jid: String?, _ name: String?) -> [String] {
+            var o: [String] = []
+            if let j = jid, j.hasSuffix("@s.whatsapp.net") { o = owners(String(j.split(separator: "@")[0])) }
+            if o.isEmpty, let n = name?.lowercased(), let m = byName[n], m.count == 1 { o = m }
+            return o
+        }
+        let media: [Int64: String] = [1: "[photo]", 2: "[video]", 3: "[voice message]", 4: "[contact]", 5: "[location]", 7: "[link]", 8: "[file]", 15: "[sticker]"]
+        do {
+            var sess = [Int64: J](), members = [Int64: (String?, String?)]()
+            for r in try wa.rows("select Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE from ZWACHATSESSION") { sess[r["Z_PK"] as! Int64] = r }
+            for r in try wa.rows("select Z_PK, ZMEMBERJID, ZCONTACTNAME from ZWAGROUPMEMBER") { members[r["Z_PK"] as! Int64] = (str(r["ZMEMBERJID"]), str(r["ZCONTACTNAME"])) }
+            for r in try wa.rows("select ZCHATSESSION, ZTEXT, ZISFROMME, ZMESSAGEDATE, ZMESSAGETYPE, ZGROUPMEMBER from ZWAMESSAGE where ZMESSAGEDATE is not null") {
+                guard let sid = r["ZCHATSESSION"] as? Int64, let se = sess[sid], let d = num(r["ZMESSAGEDATE"]) else { continue }
+                let ts = d + APPLE, fromMe = (num(r["ZISFROMME"]) ?? 0) != 0, type = num(se["ZSESSIONTYPE"]) ?? -1
+                if type == 0 {
+                    var t = clean(str(r["ZTEXT"]))
+                    if t.isEmpty { t = media[r["ZMESSAGETYPE"] as? Int64 ?? -1] ?? "" }
+                    if !t.isEmpty {
+                        let jid = str(se["ZCONTACTJID"]) ?? ""
+                        for o in waOwners(jid, str(se["ZPARTNERNAME"])) { threads["wa"]![o, default: []].append((ts, fromMe, t, jid)) }
+                    }
+                } else if type == 1, !fromMe, let gm = r["ZGROUPMEMBER"] as? Int64, let m = members[gm] {
+                    for o in waOwners(m.0, m.1) { groupLast[o] = max(groupLast[o] ?? 0, ts) }
+                }
+            }
+        } catch { NSLog("WhatsApp skipped: \(error)") }
+    }
+
+    // Call history (macOS keeps only recent calls)
+    var calls = [String: [(Double, Double, Bool)]]()
+    if let ch = try? DB(HOME + "/Library/Application Support/CallHistoryDB/CallHistory.storedata"),
+       let rows = try? ch.rows("select ZADDRESS, ZDATE, ZDURATION, ZORIGINATED from ZCALLRECORD") {
+        for r in rows {
+            guard let d = num(r["ZDATE"]) else { continue }
+            for o in owners(str(r["ZADDRESS"])) { calls[o, default: []].append((d + APPLE, num(r["ZDURATION"]) ?? 0, (num(r["ZORIGINATED"]) ?? 0) != 0)) }
+        }
+    }
+
+    let now = Date().timeIntervalSince1970
+    var cards: [J] = []
+    for var c in people {
+        let id = c["id"] as! String
+        var t = [String: J]()
+        for (k, name) in [("im", svc[id] ?? "iMessage"), ("wa", "WhatsApp")] {
+            let ms = (threads[k]![id] ?? []).sorted { $0.0 < $1.0 }
+            guard let lastM = ms.last else { continue }
+            let sent = ms.filter { $0.1 }.count
+            let real = ms.filter { !$0.2.isEmpty }
+            t[k] = ["channel": name == "iMessage" ? "iMessage" : (k == "wa" ? "WhatsApp" : "SMS"), "handle": lastM.3,
+                    "count": ms.count, "sent": sent, "received": ms.count - sent, "first": iso(ms[0].0)!, "last": iso(lastM.0)!,
+                    "last_ts": lastM.0, "last_from_me": lastM.1,
+                    "recent": real.suffix(6).map { ["d": iso($0.0)!, "me": $0.1, "t": prefix($0.2, 400)] as J }]
+        }
+        let cl = (calls[id] ?? []).sorted { $0.0 < $1.0 }
+        var ev: [(Double, String)] = t.values.map { ($0["last_ts"] as! Double, $0["channel"] as! String) }
+        if let lc = cl.last { ev.append((lc.0, "call")) }
+        let last = ev.max { $0.0 < $1.0 }
+        let age = last.map { (now - $0.0) / YEAR }
+        let anyReply = t.values.contains { ($0["received"] as! Int) > 0 } || !cl.isEmpty
+        var cls: String
+        if let a = age { cls = a < 0.5 ? "live" : a < 2 ? "warm" : a < 5 ? "stale" : "dead" }
+        else { cls = (groupLast[id].map { (now - $0) / YEAR < 2 } ?? false) ? "stale" : "dead" }
+        let total = t.values.reduce(0) { $0 + ($1["count"] as! Int) }
+        if (cls == "live" || cls == "warm") && !anyReply && total <= 3 { cls = "stale" }
+        var to: J? = nil
+        if let im = t["im"] { to = ["handle": im["handle"]!, "service": im["channel"]!] }
+        else if let phones = c["phones"] as? [J], !phones.isEmpty {
+            let p = phones.sorted { (["mobile", "iphone", "main", ""].contains($0["label"] as! String) ? 0 : 1) < (["mobile", "iphone", "main", ""].contains($1["label"] as! String) ? 0 : 1) }[0]["number"] as! String
+            let d = p.filter { $0.isASCII && $0.isNumber }
+            to = ["handle": p.trimmingCharacters(in: .whitespaces).hasPrefix("+") ? "+" + d : (d.count == 10 ? "+1" + d : "+" + d), "service": "auto"]
+        }
+        var s: String
+        if let l = last {
+            let top = t.values.max { ($0["last_ts"] as! Double) < ($1["last_ts"] as! Double) }
+            let topTs = top?["last_ts"] as? Double ?? 0
+            let who = top == nil || topTs < l.0 ? "talked" : ((top!["last_from_me"] as! Bool) ? "you wrote" : "they wrote")
+            s = "Last \(who) \(ago(l.0)) on \(l.1)"
+            if let tp = top, let rec = tp["recent"] as? [J], let lr = rec.last, topTs >= l.0 { s += ": \u{201c}\(prefix(lr["t"] as! String, 120))\u{201d}" }
+            if total > 0 { s += " \u{00b7} \(total) messages since \(prefix(t.values.map { $0["first"] as! String }.min()!, 4))" }
+            if !cl.isEmpty { s += " \u{00b7} \(cl.count) recent calls" }
+        } else if let g = groupLast[id] { s = "No direct messages; last spoke in a group chat you share \(ago(g))." }
+        else if !historyAvailable { s = "Message history is off: give Contacts Triage Full Disk Access, then reopen it." }
+        else { s = "No messages or calls found with this person." }
+        c["cls"] = cls; c["kind"] = (c["company"] as! Bool) ? "business" : "person"; c["summary"] = s; c["to"] = to ?? NSNull()
+        c["last"] = last.map { ["ts": $0.0, "channel": $0.1] } ?? NSNull()
+        c["threads"] = t
+        c["calls"] = cl.last.map { lc in ["count": cl.count, "last": iso(lc.0)!, "outgoing": lc.2, "minutes": (lc.1 / 6).rounded() / 10] } ?? NSNull()
+        cards.append(c)
+    }
+    let order = ["live": 0, "warm": 1, "stale": 2, "dead": 3]
+    func lastTs(_ c: J) -> Double { ((c["last"] as? J)?["ts"] as? Double) ?? 0 }
+    cards.sort {
+        let a = (order[$0["cls"] as! String]!, -lastTs($0)), b = (order[$1["cls"] as! String]!, -lastTs($1))
+        if a != b { return a < b }
+        return ($0["name"] as! String).lowercased() < ($1["name"] as! String).lowercased()
+    }
+    return cards
+}
+
+// MARK: - decisions, plan and apply (same files and rules as triage.py)
+
+let lock = NSLock()
+func loadDec() -> J { readJSON(path("decisions.json")) ?? [:] }
+func saveDec(_ d: J) { writeAtomic((try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted])) ?? Data(), path("decisions.json")) }
+func loadCards() -> J { readJSON(path("cards.json")) ?? ["cards": []] }
+
+struct Plan { var sends: [(J, String)] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0
+    var phrase: String { "SEND \(sends.count) DELETE \(deletes.count)" } }
+
+func makePlan() -> Plan {
+    let cards = Dictionary(((loadCards()["cards"] as? [J]) ?? []).map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
+    let dec = loadDec()
+    var done = Set<String>()
+    if let log = try? String(contentsOfFile: path("applied.jsonl"), encoding: .utf8) {
+        for l in log.split(separator: "\n") {
+            if let e = (try? JSONSerialization.jsonObject(with: Data(l.utf8))) as? J, e["ok"] as? Bool == true { done.insert("\(e["step"]!)|\(e["id"]!)") }
+        }
+    }
+    var p = Plan(); p.total = cards.count; p.decided = dec.count
+    var seen = Set<String>()
+    let items = dec.compactMap { k, v -> (String, J)? in (v as? J).map { (k, $0) } }.sorted { (num($0.1["ts"]) ?? 0) < (num($1.1["ts"]) ?? 0) }
+    for (cid, d) in items {
+        guard let c = cards[cid] else { continue }
+        let a = d["action"] as? String
+        if a == "delete" { if !done.contains("delete|\(cid)") { p.deletes.append(c) } }
+        else if a == "message", let to = c["to"] as? J, let h = to["handle"] as? String, !seen.contains(h) {
+            seen.insert(h); if !done.contains("send|\(cid)") { p.sends.append((c, d["message"] as? String ?? "")) }
+        } else { p.keeps.append(c) }
+    }
+    return p
+}
+
+func pad(_ s: String, _ n: Int) -> String { s.count >= n ? prefix(s, n) : s + String(repeating: " ", count: n - s.count) }
+
+func planText(_ p: Plan) -> String {
+    var o = "PLAN  \(p.total) contacts: \(p.decided) decided, \(p.total - p.decided) not reviewed (left alone)\n\nSEND \(p.sends.count) messages\n"
+    for (c, m) in p.sends { let to = c["to"] as! J; o += "  \(pad(c["name"] as! String, 30)) \(pad(to["handle"] as! String, 26)) \(pad(to["service"] as! String, 9)) \"\(m)\"\n" }
+    o += "\nDELETE \(p.deletes.count) contacts\n"
+    for c in p.deletes {
+        let ph = (c["phones"] as! [J]).map { $0["number"] as! String }
+        o += "  \(pad(c["name"] as! String, 30)) \((ph.isEmpty ? c["emails"] as! [String] : ph).joined(separator: ", "))\n"
+    }
+    o += "\nKEEP silently: \(p.keeps.count)\n"
+    return o
+}
+
+func appleScriptString(_ s: String) -> String {
+    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+}
+
+func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, String) {
+    let src = """
+    tell application "Messages"
+      set s to 1st account whose service type = \(service == "iMessage" ? "iMessage" : "SMS")
+      send \(appleScriptString(text)) to participant \(appleScriptString(handle)) of s
+    end tell
+    """
+    var err: NSDictionary?
+    var ok = false
+    DispatchQueue.main.sync { ok = NSAppleScript(source: src)?.executeAndReturnError(&err) != nil }
+    return (ok, ok ? "via \(service)" : (err?[NSAppleScript.errorMessage] as? String ?? "failed"))
+}
+
+func backupAll() throws -> String {
+    let keys = [CNContactVCardSerialization.descriptorForRequiredKeys()]
+    var all: [CNContact] = []
+    let req = CNContactFetchRequest(keysToFetch: keys); req.unifyResults = false
+    try store.enumerateContacts(with: req) { c, _ in all.append(c) }
+    let data = try CNContactVCardSerialization.data(with: all)
+    let stamp = { () -> String in let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"; return f.string(from: Date()) }()
+    let dir = HOME + "/Documents"
+    let f = dir + "/contacts-backup-\(stamp).vcf"
+    try data.write(to: URL(fileURLWithPath: f))
+    guard data.count > 0 else { throw NoAccess(message: "empty backup") }
+    return f
+}
+
+func deleteContact(_ id: String) -> (Bool, String) {
+    do {
+        let c = try store.unifiedContact(withIdentifier: id, keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
+        let r = CNSaveRequest(); r.delete(c.mutableCopy() as! CNMutableContact); try store.execute(r)
+        return (true, "")
+    } catch { return (false, error.localizedDescription) }
+}
+
+/// Runs off the main thread. Asks once in a native dialog, with the exact counts, before anything is sent or deleted.
+func applyPlan(window: NSWindow?) -> String {
+    let p = makePlan()
+    var o = planText(p)
+    if p.sends.isEmpty && p.deletes.isEmpty { return o + "\nNothing to send or delete." }
+    var go = false
+    DispatchQueue.main.sync {
+        let a = NSAlert()
+        a.messageText = "Send \(p.sends.count) text\(p.sends.count == 1 ? "" : "s") and delete \(p.deletes.count) contact\(p.deletes.count == 1 ? "" : "s")?"
+        a.informativeText = (p.deletes.isEmpty ? "" : "A backup of all your contacts is saved to your Documents folder first. Double-click it to restore.\n\n")
+            + "Texts go out through Messages. This can't be undone."
+        a.addButton(withTitle: "Cancel"); a.addButton(withTitle: p.phrase.capitalized)
+        a.alertStyle = .warning
+        go = a.runModal() == .alertSecondButtonReturn
+    }
+    if !go { return o + "\nCancelled: nothing was sent or deleted." }
+    if !p.deletes.isEmpty {
+        do { o += "\nBackup of every contact: \(try backupAll()) (double-click it to restore)\n" }
+        catch { return o + "\nBackup failed, nothing changed: \(error.localizedDescription)" }
+    }
+    func record(_ step: String, _ c: J, _ ok: Bool, _ detail: String) {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let line = json(["t": f.string(from: Date()), "step": step, "id": c["id"]!, "name": c["name"]!, "ok": ok, "detail": detail])
+        if let h = FileHandle(forWritingAtPath: path("applied.jsonl")) { h.seekToEndOfFile(); h.write(line + Data("\n".utf8)); h.closeFile() }
+        else { writeAtomic(line + Data("\n".utf8), path("applied.jsonl")) }
+        o += (ok ? "ok   " : "FAIL ") + step + " " + (c["name"] as! String) + " " + detail + "\n"
+    }
+    for (c, m) in p.sends {
+        let to = c["to"] as! J, h = to["handle"] as! String
+        var res = (false, "")
+        for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) { res = sendMessage(h, m, s); if res.0 { break } }
+        record("send", c, res.0, res.1); Thread.sleep(forTimeInterval: 1.5)
+    }
+    var deleted = Set<String>(), sent = Set<String>()
+    for (c, _) in p.sends where o.contains("ok   send \(c["name"] as! String)") { sent.insert(c["id"] as! String) }
+    for c in p.deletes { let r = deleteContact(c["id"] as! String); record("delete", c, r.0, r.1); if r.0 { deleted.insert(c["id"] as! String) } }
+    lock.lock()
+    var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { !deleted.contains($0["id"] as! String) }
+    writeAtomic(json(data), path("cards.json"))
+    var d = loadDec()
+    for id in deleted { d.removeValue(forKey: id) }
+    for id in sent { if var e = d[id] as? J { e["action"] = "keep"; e["sent"] = e["message"]; e.removeValue(forKey: "message"); d[id] = e } }
+    saveDec(d); lock.unlock()
+    return o + "\nDone. Log: \(path("applied.jsonl"))"
+}
+
+func editContact(_ id: String, _ ch: J) -> (Bool, String) {
+    do {
+        let keys: [CNKeyDescriptor] = fetchKeys
+        let c = try store.unifiedContact(withIdentifier: id, keysToFetch: keys).mutableCopy() as! CNMutableContact
+        if let v = ch["first_name"] as? String { c.givenName = v }
+        if let v = ch["last_name"] as? String { c.familyName = v }
+        if let v = ch["org"] as? String { c.organizationName = v }
+        if let ps = ch["phones"] as? [String] {
+            let old = c.phoneNumbers.map(\.label)
+            c.phoneNumbers = ps.enumerated().map { i, n in CNLabeledValue(label: i < old.count ? old[i] : CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: n)) }
+        }
+        if let es = ch["emails"] as? [String] {
+            let old = c.emailAddresses.map(\.label)
+            c.emailAddresses = es.enumerated().map { i, e in CNLabeledValue(label: i < old.count ? old[i] : CNLabelHome, value: e as NSString) }
+        }
+        let r = CNSaveRequest(); r.update(c); try store.execute(r)
+        return (true, "")
+    } catch { return (false, error.localizedDescription) }
+}
+
+func updateCard(_ c: inout J, _ ch: J) {
+    for k in ["first_name", "last_name", "org"] { if let v = ch[k] { c[k] = v } }
+    if let ps = ch["phones"] as? [String] {
+        let old = (c["phones"] as? [J] ?? []).map { $0["label"] as? String ?? "" }
+        c["phones"] = ps.enumerated().map { i, n in ["number": n, "label": i < old.count ? old[i] : "mobile"] }
+        if (c["to"] as? J)?["service"] as? String ?? "auto" == "auto" {
+            if let n = ps.first { let d = n.filter { $0.isASCII && $0.isNumber }
+                c["to"] = d.isEmpty ? NSNull() : ["handle": n.hasPrefix("+") ? "+" + d : (d.count == 10 ? "+1" + d : "+" + d), "service": "auto"] }
+            else { c["to"] = NSNull() }
+        }
+    }
+    if let es = ch["emails"] { c["emails"] = es }
+    let name = [c["first_name"] as? String ?? "", c["last_name"] as? String ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
+    c["name"] = !name.isEmpty ? name : ((c["org"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? c["name"]!)
+}
+
+// MARK: - the page, served from triage://app/ inside the window
+
+let scanned = DispatchSemaphore(value: 0)
+var scanError: String?
+
+final class Scheme: NSObject, WKURLSchemeHandler {
+    weak var window: NSWindow?
+    var stopped = Set<ObjectIdentifier>()
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        let req = task.request, p = req.url?.path ?? "/"
+        var bodyData = req.httpBody ?? Data()
+        if bodyData.isEmpty, let s = req.httpBodyStream {
+            s.open(); var buf = [UInt8](repeating: 0, count: 65536)
+            while s.hasBytesAvailable { let n = s.read(&buf, maxLength: buf.count); if n <= 0 { break }; bodyData.append(buf, count: n) }
+            s.close()
+        }
+        let b = ((try? JSONSerialization.jsonObject(with: bodyData)) as? J) ?? [:]
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let (data, type, code) = self.handle(p, req.httpMethod ?? "GET", b)
+            DispatchQueue.main.async {
+                guard !self.stopped.contains(ObjectIdentifier(task)) else { return }
+                let r = HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: "HTTP/1.1",
+                                        headerFields: ["Content-Type": type + "; charset=utf-8", "Cache-Control": "no-store"])!
+                task.didReceive(r); task.didReceive(data); task.didFinish()
+            }
+        }
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { stopped.insert(ObjectIdentifier(task)) }
+
+    func handle(_ p: String, _ method: String, _ b: J) -> (Data, String, Int) {
+        if p == "/" || p == "/index.html" {
+            let html = (try? String(contentsOf: Bundle.main.url(forResource: "index", withExtension: "html")!, encoding: .utf8)) ?? ""
+            return (Data(html.replacingOccurrences(of: "<body>", with: "<body data-runner data-app>", options: [], range: html.range(of: "<body>")).utf8), "text/html", 200)
+        }
+        if p.hasPrefix("/api/") { scanned.wait(); scanned.signal() }
+        if let e = scanError, p.hasPrefix("/api/") { return (json(["error": e]), "application/json", 500) }
+        lock.lock(); defer { lock.unlock() }
+        switch (method, p) {
+        case ("GET", "/api/cards"): return (fm.contents(atPath: path("cards.json")) ?? Data("{}".utf8), "application/json", 200)
+        case ("GET", "/api/decisions"): return (json(loadDec()), "application/json", 200)
+        case ("GET", "/api/dry-run"):
+            let pl = makePlan()
+            return (Data((planText(pl) + "\nDRY RUN: nothing was sent or deleted. Press Apply to do it.").utf8), "text/plain", 200)
+        case ("POST", "/api/apply"):
+            lock.unlock(); defer { lock.lock() }
+            return (Data(applyPlan(window: window).utf8), "text/plain", 200)
+        case ("POST", "/api/decision"):
+            var d = loadDec()
+            guard let id = b["id"] as? String else { return (json(["error": "no id"]), "application/json", 400) }
+            let a = b["action"] as? String
+            if a == nil { d.removeValue(forKey: id) }
+            else if ["delete", "keep", "message"].contains(a!) {
+                var e: J = ["action": a!, "name": b["name"] as? String ?? "", "ts": Date().timeIntervalSince1970]
+                let msg = (b["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if a == "message" { if msg.isEmpty { e["action"] = "keep" } else { e["message"] = msg } }
+                d[id] = e
+            } else { return (json(["error": "bad action"]), "application/json", 400) }
+            saveDec(d); return (json(["decisions": d]), "application/json", 200)
+        case ("POST", "/api/undo"):
+            var d = loadDec()
+            guard let cid = d.max(by: { (num(($0.value as? J)?["ts"]) ?? 0) < (num(($1.value as? J)?["ts"]) ?? 0) })?.key else { return (json(["decisions": d]), "application/json", 200) }
+            d.removeValue(forKey: cid); saveDec(d); return (json(["undone": cid, "decisions": d]), "application/json", 200)
+        case ("POST", "/api/edit"):
+            var data = loadCards(); var cards = data["cards"] as? [J] ?? []
+            guard let id = b["id"] as? String, let i = cards.firstIndex(where: { $0["id"] as? String == id }) else { return (json(["error": "no such card"]), "application/json", 404) }
+            let ch = b["changes"] as? J ?? [:]
+            let (ok, err) = editContact(id, ch)
+            if !ok { return (json(["error": err]), "application/json", 500) }
+            updateCard(&cards[i], ch); data["cards"] = cards; writeAtomic(json(data), path("cards.json"))
+            return (json(["card": cards[i]]), "application/json", 200)
+        default: return (json(["error": "not found"]), "application/json", 404)
+        }
+    }
+}
+
+// MARK: - app
+
+final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+    var window: NSWindow!
+    let scheme = Scheme()
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        buildMenu()
+        try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
+        let cfg = WKWebViewConfiguration()
+        cfg.setURLSchemeHandler(scheme, forURLScheme: "triage")
+        let web = WKWebView(frame: .zero, configuration: cfg)
+        web.navigationDelegate = self; web.uiDelegate = self
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "Contacts Triage"; window.contentView = web; window.center(); window.setFrameAutosaveName("main")
+        window.makeKeyAndOrderFront(nil); scheme.window = window
+        NSApp.activate(ignoringOtherApps: true)
+        web.load(URLRequest(url: URL(string: "triage://app/")!))   // the page waits for the scan, so the window isn't blank meanwhile
+        requestContacts { granted in
+            if !granted { self.denied(); return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let cards = try scan()
+                    let out: J = ["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "cards": cards]
+                    writeAtomic(json(out), path("cards.json"))
+                } catch { scanError = "Couldn't read Contacts: \(error.localizedDescription)" }
+                scanned.signal()
+                DispatchQueue.main.async { if !historyAvailable { self.askFullDiskAccess() } }
+            }
+        }
+    }
+
+    func requestContacts(_ done: @escaping (Bool) -> Void) {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .authorized: done(true)
+        case .notDetermined: store.requestAccess(for: .contacts) { ok, _ in DispatchQueue.main.async { done(ok) } }
+        default: done(false)
+        }
+    }
+
+    func denied() {
+        let a = NSAlert()
+        a.messageText = "Contacts Triage needs access to your contacts"
+        a.informativeText = "Turn on Contacts Triage in System Settings > Privacy & Security > Contacts, then open it again."
+        a.addButton(withTitle: "Open Settings"); a.addButton(withTitle: "Quit")
+        if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts")!) }
+        NSApp.terminate(nil)
+    }
+
+    func askFullDiskAccess() {
+        let a = NSAlert()
+        a.messageText = "See when you last talked to each person?"
+        a.informativeText = "To show your last message with each contact, Contacts Triage reads your Messages, WhatsApp and call history on this Mac. Nothing leaves your Mac. macOS only allows this with Full Disk Access: in System Settings > Privacy & Security > Full Disk Access, turn on Contacts Triage (or click + and add it from Applications), then reopen the app.\n\nYou can also continue without history."
+        a.addButton(withTitle: "Open Settings"); a.addButton(withTitle: "Continue Without History")
+        if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!) }
+    }
+
+    // Links (sms:, addressbook:, Facebook, Google, WhatsApp) open in their own apps, never inside the window.
+    func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let u = a.request.url, u.scheme != "triage" { NSWorkspace.shared.open(u); decisionHandler(.cancel); return }
+        decisionHandler(.allow)
+    }
+    func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration, for a: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let u = a.request.url { NSWorkspace.shared.open(u) }
+        return nil
+    }
+    func webView(_ w: WKWebView, runJavaScriptAlertPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let a = NSAlert(); a.messageText = m; a.runModal(); completionHandler()
+    }
+    func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage m: String, initiatedByFrame f: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+        let a = NSAlert(); a.messageText = m; a.addButton(withTitle: "OK"); a.addButton(withTitle: "Cancel"); completionHandler(a.runModal() == .alertFirstButtonReturn)
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { true }
+
+    func buildMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem(); main.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Contacts Triage", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Contacts Triage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        let editItem = NSMenuItem(); main.addItem(editItem)
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        NSApp.mainMenu = main
+    }
+}
+
+// `ContactsTriage --scan` (from Terminal): scan, print the counts like triage.py, write cards.json, and exit. Used by tests.
+if CommandLine.arguments.contains("--scan") {
+    try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
+    do {
+        let cards = try scan()
+        writeAtomic(json(["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "cards": cards]), path("cards.json"))
+        let n = { (k: String) in cards.filter { $0["cls"] as? String == k }.count }
+        print("\(cards.count) contacts: \(n("live")) live, \(n("warm")) warm, \(n("stale")) stale, \(n("dead")) dead\(historyAvailable ? "" : " (no message history)")")
+        print(planText(makePlan()), terminator: "")
+        exit(0)
+    } catch { print("Couldn't read Contacts: \(error)"); exit(1) }
+}
+
+let app = NSApplication.shared
+let delegate = App()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

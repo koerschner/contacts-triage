@@ -138,6 +138,7 @@
   <p class="note" id="rvnote"></p>
   <div id="rows"></div>
   <div style="margin-top:22px"><button id="drybtn" style="text-decoration:underline;text-underline-offset:3px;font-size:13px">Dry run: show exactly what would be sent and deleted</button></div>
+  <div style="margin-top:10px"><button id="applybtn" style="display:none;font-weight:600;font-size:14px">Apply: send these texts and delete these contacts…</button></div>
   <div id="dry"></div>
 </div></section>
 <footer>
@@ -250,7 +251,7 @@ function editForm() {
   const f = (k, label, v) => `<label class="ef"><span>${label}</span><input data-k="${k}" value="${esc(v)}"></label>`;
   $('#card').innerHTML = `<div class="sec" style="margin-top:0">Edit contact${TOUCH ? '' : ' · Enter saves · Esc cancels'}</div>` +
     f('first_name', 'First', c.first_name ?? c.first ?? '') + f('last_name', 'Last', c.last_name ?? '') + f('org', 'Company', c.org || '') +
-    f('phones', 'Phones', c.phones.map(p => p.number).join(', ')) + f('emails', 'Emails', c.emails.join(', ')) + f('note', 'Note', c.note || '') +
+    f('phones', 'Phones', c.phones.map(p => p.number).join(', ')) + f('emails', 'Emails', c.emails.join(', ')) + (APP ? '' : f('note', 'Note', c.note || '')) +
     `<div class="efb"><button data-ef="cancel">Cancel</button><button class="sv" data-ef="save">Save</button></div>` +
     `<div class="meta" style="margin-top:10px">Saves straight to your Contacts. For addresses, photos and the rest, <a href="addressbook://${esc(c.id)}">open in Contacts</a>.</div>`;
   if (!TOUCH) { const i = $('#card input'); i.focus(); i.select(); }
@@ -263,7 +264,7 @@ async function saveEdit() {
   if (v.first_name !== (c.first_name ?? c.first ?? '')) ch.first_name = v.first_name;
   if (v.last_name !== (c.last_name ?? '')) ch.last_name = v.last_name;
   if (v.org !== (c.org || '')) ch.org = v.org;
-  if (v.note !== (c.note || '')) ch.note = v.note;
+  if (v.note !== undefined && v.note !== (c.note || '')) ch.note = v.note;
   if (v.phones !== c.phones.map(p => p.number).join(', ')) ch.phones = split(v.phones);
   if (v.emails !== c.emails.join(', ')) ch.emails = split(v.emails);
   if (!Object.keys(ch).length) return render();
@@ -296,7 +297,7 @@ function review() {
     `<span style="flex:1"></span><span style="color:var(--dim);font-size:13px">${cards.length - Object.keys(dec).length} not reviewed (left alone)</span>`;
   $('#rvnote').textContent = STATIC
     ? {message:'Edit any text in place, then tap send now: Messages opens with it filled in.', delete:'Nothing is deleted from your phone. How to remove them is below.', keep:'These stay in your contacts and get no message.'}[tab]
-    : {message:'Edit any text in place. Nothing is sent until you run apply.', delete:'Nothing is deleted until you run apply, which saves a backup first.', keep:'These stay in Contacts and get no message.'}[tab];
+    : {message:`Edit any text in place. Nothing is sent until you ${APP ? 'press Apply below' : 'run apply'}.`, delete:`Nothing is deleted until you ${APP ? 'press Apply below' : 'run apply'}, which saves a backup first.`, keep:'These stay in Contacts and get no message.'}[tab];
   const handle = c => c.to ? `${c.to.handle} · ${c.to.service === 'auto' ? 'iMessage or SMS' : c.to.service}` : (c.phones[0]?.number || c.emails[0] || '');
   const hasWa = c => (c.threads && c.threads.wa) || c.wa;
   $('#rows').innerHTML = groups[tab].map(([c,d]) => `<div class="row" data-id="${esc(c.id)}">
@@ -310,7 +311,7 @@ function review() {
 async function setDec(id, action, message) {
   const c = byId[id]; dec = (await post('/api/decision', {id, action: action || null, message, name:c.name})).decisions; review();
 }
-function toggleReview(on) { document.body.classList.toggle('rv', on); $('#dry').textContent = ''; $('#drybtn').style.display = STATIC ? 'none' : ''; on ? (review(), STATIC && staticExport()) : render(); }
+function toggleReview(on) { document.body.classList.toggle('rv', on); $('#dry').textContent = ''; $('#drybtn').style.display = STATIC ? 'none' : ''; $('#applybtn').style.display = APP && !STATIC ? '' : 'none'; on ? (review(), STATIC && staticExport()) : render(); }
 
 document.addEventListener('click', e => {
   const t = e.target;
@@ -318,6 +319,9 @@ document.addEventListener('click', e => {
   else if (t.id === 'rvbtn') toggleReview(!document.body.classList.contains('rv'));
   else if (t.dataset.t) { tab = t.dataset.t; review(); }
   else if (t.dataset.a !== undefined && t.closest('.row')) setDec(t.closest('.row').dataset.id, t.dataset.a);
+  else if (t.id === 'applybtn') { $('#dry').textContent = 'Waiting for you to confirm…'; fetch('/api/apply', {method:'POST'}).then(r => r.text()).then(async x => {
+      const [d, nd] = await Promise.all([fetch('/api/cards').then(r => r.json()), fetch('/api/decisions').then(r => r.json())]);
+      cards = d.cards; byId = {}; cards.forEach(c => byId[c.id] = c); dec = nd; review(); $('#dry').textContent = x; }); }
   else if (t.id === 'drybtn') { $('#dry').textContent = 'Working…'; fetch('/api/dry-run').then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.dataset.edit || t.id === 'nm') editForm();
   else if (t.dataset.sent) {   // texted by hand from this phone: keep them, but never queue a second text
@@ -388,6 +392,7 @@ const TOUCH = matchMedia('(pointer:coarse)').matches;
 })();
 // ---- Static mode (no Mac server behind the page, e.g. the public website): an iPhone .vcf parsed in the browser, or the demo deck.
 // Decisions live in this browser only (localStorage per file); nothing is uploaded.
+const APP = document.body.hasAttribute('data-app');   // the Mac app (Contacts Triage.app) serves the page
 let STATIC = null;   // null when a Mac runner serves the page; else {key, raw: {id: vcard text}}
 async function localApi(u, b) {
   if (u === '/api/decision') {
