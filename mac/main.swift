@@ -553,11 +553,13 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         web.navigationDelegate = self; web.uiDelegate = self
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Contacts Triage"; window.contentView = web; window.center(); window.setFrameAutosaveName("main")
-        window.makeKeyAndOrderFront(nil); scheme.window = window
+        scheme.window = window
         NSApp.activate(ignoringOtherApps: true)
-        web.load(URLRequest(url: URL(string: "triage://app/")!))   // the page waits for the scan, so the window isn't blank meanwhile
+        web.load(URLRequest(url: URL(string: "triage://app/")!))   // the page waits for the scan
+        // Ask for Contacts first and show the window after, so the macOS permission prompt is never hidden behind it.
         requestContacts { granted in
             if !granted { self.denied(); return }
+            self.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let cards = try scan()

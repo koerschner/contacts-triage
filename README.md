@@ -9,6 +9,8 @@ Claude Opus, assisting Nathan:
 >
 > **On an iPhone (or any browser):** open https://contacts-triage.vercel.app, export your contacts from the Contacts app (Lists, press and hold All Contacts, Export, Save to Files) and pick the file. It's parsed in your browser and never uploaded. There's also a demo deck.
 >
+> **Mac app:** open `Contacts-Triage-<version>.dmg`, drag Contacts Triage to Applications and open it. It asks for Contacts access. For message history, turn it on under System Settings > Privacy & Security > Full Disk Access and reopen it. Review your swipes, then press Apply: a native dialog with the exact counts asks before anything is sent or deleted, and a backup of every contact goes to Documents first. It's signed with a Developer ID and notarized. Build it with `mac/build.sh` (the comments at the top say how to sign and notarize).
+>
 > **On a Mac, with your message history (Homebrew):**
 >
 > ```sh
