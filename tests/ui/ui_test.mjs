@@ -34,6 +34,15 @@ const ok = (name) => console.log("ok  ", name);
     if (shots) await pg.screenshot({ path: `${shots}/card-${scheme}.png` });
     if (scheme === "light") { await done(); ok("light mode"); continue; }
     assert.equal(await pg.textContent("#nm"), "Person 00000");
+    assert.equal(await pg.inputValue("#msg"), "Happy holidays, Person!", "{first name} is filled in");
+    await pg.keyboard.press("i");
+    assert.equal(await pg.evaluate(() => document.activeElement.id), "msg", "i jumps into the message box");
+    assert.equal(await pg.inputValue("#msg"), "Happy holidays, Person!", "the i isn't typed");
+    await pg.keyboard.press("Escape");
+    assert.notEqual(await pg.evaluate(() => document.activeElement.id), "msg", "Esc leaves the box");
+    await pg.evaluate(() => appSetDefault("Hey {first name}"));   // what Settings does
+    assert.equal(await pg.inputValue("#msg"), "Hey Person", "Settings changes the default live");
+    await pg.evaluate(() => appSetDefault("Happy holidays, {first name}!"));
     assert.equal(await pg.getAttribute('a:text("open in Messages")', "href"), "sms:+14085550000", "open in Messages uses the number");
     await pg.keyboard.press("d"); await pg.waitForTimeout(250);
     assert.equal(await pg.textContent("#nm"), "Person 00001");

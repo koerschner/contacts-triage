@@ -161,7 +161,7 @@
   <div id="btns"><button class="nav" data-b="prev" aria-label="Previous contact">‹</button><button class="del" data-b="delete">Delete</button><button data-b="keep">Keep</button><button class="txt" data-b="message">Text</button><button class="nav" data-b="next" aria-label="Next contact">›</button></div>
   <div class="keys">
     <span><kbd>← →</kbd>move</span><span><kbd>Enter</kbd>keep + text</span><span><kbd>K</kbd>keep, no text</span><span><kbd>D</kbd>delete</span>
-    <span><kbd>C</kbd>edit contact</span><span><kbd>E</kbd>edit text</span><span><kbd>Z</kbd>undo</span><span><kbd>Space</kbd>details</span><span><kbd>R</kbd>review</span>
+    <span><kbd>C</kbd>edit contact</span><span><kbd>I</kbd>type a message (Esc to leave)</span><span><kbd>Z</kbd>undo</span><span><kbd>Space</kbd>details</span><span><kbd>R</kbd>review</span>
   </div>
 </footer>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -169,6 +169,10 @@
 // One UI for both data shapes: the public scan (c.threads.im / c.threads.wa) and richer local builds (c.im, c.wa, gmail, notes, groups).
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+// The default text; "{first name}" becomes each person's first name (or their name if there's no first name).
+const firstName = c => (c.first_name || c.first || (c.kind !== 'business' && c.name !== '(no name)' ? (c.name || '').split(' ')[0] : '') || '').trim();
+const defaultFor = c => { const f = firstName(c), m = DEFAULT || '';
+  return f ? m.replace(/\{first ?name\}/gi, f) : m.replace(/,?\s*\{first ?name\}/gi, '').trim(); };   // no first name: "Happy holidays!" 
 let DATA, DEFAULT, cards = [], byId = {}, dec = {}, filter = 'all', cur = null, open = localStorage.open !== '0', tab = 'message', busy = false, editing = false;
 
 const post = (u, b) => STATIC ? localApi(u, b) : fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)}).then(r => r.json());
@@ -236,7 +240,7 @@ function render() {
     $('#msg').style.visibility = 'hidden'; $('#noto').textContent = ''; return;
   }
   const d = dec[c.id];
-  $('#msg').style.visibility = ''; $('#msg').value = d && d.action === 'message' ? d.message : DEFAULT; $('#msg').blur();
+  $('#msg').style.visibility = ''; $('#msg').value = d && d.action === 'message' ? d.message : defaultFor(c); $('#msg').blur();
   $('#noto').textContent = c.to ? '' : 'No phone number on this card: Enter keeps it, nothing can be texted.';
   const last = c.last || c.weak_last;
   const noHistory = DATA && DATA.history === false;
@@ -260,7 +264,7 @@ function render() {
   if ((c.notes || []).length) more += `<div class="sec">Notes</div>` + c.notes.map(n => `<div class="msg"><span class="dt">${esc(n.note).slice(0,10)}</span><span class="tx">${esc(n.text)}</span></div>`).join('');
   if (!more && !c.vcf && !noHistory) more = '<div class="meta">Nothing found in your messages or calls.</div>';
   const smsTo = c.to && !c.to.handle.includes('@') ? c.to.handle : (c.to ? c.to.handle : null);
-  const sendNow = (TOUCH || STATIC) && smsTo ? `<br><a class="sendnow" data-sent="${esc(c.id)}" href="sms:${esc(smsTo)}&body=${encodeURIComponent(d && d.action === 'message' ? d.message : DEFAULT)}">Send now from this phone ›</a>` : '';
+  const sendNow = (TOUCH || STATIC) && smsTo ? `<br><a class="sendnow" data-sent="${esc(c.id)}" href="sms:${esc(smsTo)}&body=${encodeURIComponent(d && d.action === 'message' ? d.message : defaultFor(c))}">Send now from this phone ›</a>` : '';
   const state = d ? `<div class="queued ${d.action}">${{message:'Will text: “' + esc(d.message) + '”', keep:'Keeping, no text', delete:'Will delete'}[d.action]}</div>` : '';
   el.innerHTML = `${historyBanner()}${state}
     <h1 id="nm" title="C to edit">${esc(c.name)}</h1>
@@ -349,6 +353,7 @@ async function setDec(id, action, message) {
 // Edit › Undo (⌘Z) in the Mac app: undo typing inside a field, otherwise undo the last swipe.
 window.appFind = () => { toggleReview(false); $('#q').focus(); $('#q').select(); };
 $('#q').addEventListener('input', () => { query = $('#q').value.trim().toLowerCase(); cur = null; render(); });
+window.appSetDefault = m => { DEFAULT = m; if (DATA) DATA.message = m; if (!document.body.classList.contains('rv') && !editing) render(); };
 window.appUndo = () => { const a = document.activeElement; if (a && a.tagName === 'INPUT') document.execCommand('undo'); else if (!editing && cards.length) undo(); };
 async function applyNow() {   // the Mac app asks for confirmation natively, then works through the plan; poll its progress
   $('#applybtn').disabled = true; $('#dry').textContent = 'Waiting for you to confirm…';
@@ -358,6 +363,7 @@ async function applyNow() {   // the Mac app asks for confirmation natively, the
   clearInterval(poll); $('#cancelbtn').style.display = 'none'; $('#cancelbtn').textContent = 'Stop after this one'; $('#applybtn').disabled = false;
   const [d, nd] = await Promise.all([fetch('/api/cards').then(r => r.json()), fetch('/api/decisions').then(r => r.json())]);
   cards = d.cards; byId = {}; cards.forEach(c => byId[c.id] = c); dec = nd; review(); $('#dry').textContent = x;
+  if (/Backup of every contact: /.test(x)) $('#dry').insertAdjacentHTML('afterbegin', '<button data-reveal="1" style="font:14px -apple-system,sans-serif;text-decoration:underline;margin-bottom:10px">Show backup in Finder</button>\n');
 }
 function historyBanner() {   // the Mac app without Full Disk Access can't see messages, so it can't tell live from dead
   return DATA && DATA.history === false ? `<div class="banner">Message history is off, so every contact looks the same. To see when you last talked to each person,
@@ -373,6 +379,7 @@ document.addEventListener('click', e => {
   else if (t.dataset.a !== undefined && t.closest('.row')) setDec(t.closest('.row').dataset.id, t.dataset.a);
   else if (t.id === 'applybtn') applyNow();
   else if (t.id === 'cancelbtn') { t.textContent = 'Stopping…'; post('/api/cancel', {}); }
+  else if (t.dataset.reveal) post('/api/reveal-backup', {});
   else if (t.dataset.settings) post('/api/open-settings', {pane: t.dataset.settings});
   else if (t.id === 'drybtn') { $('#dry').textContent = 'Working…'; fetch('/api/dry-run').then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.dataset.edit || t.id === 'nm') editForm();
@@ -417,7 +424,7 @@ document.addEventListener('keydown', e => {
   else if (k === 'z' || e.key === 'Backspace') undo();
   else if (k === 'c') editForm();
   else if (e.key === ' ') { open = !open; localStorage.open = open ? '1' : '0'; $('#more')?.classList.toggle('closed', !open); }
-  else if (k === 'e') { const m = $('#msg'); m.focus(); m.select(); }
+  else if (k === 'e' || k === 'i') { e.preventDefault(); const m = $('#msg'); m.focus(); m.setSelectionRange(m.value.length, m.value.length); }   // i: type a message, Esc: back to the cards
   else if (k === 'r') toggleReview(true);
   else return;
   e.preventDefault();

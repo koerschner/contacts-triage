@@ -12,7 +12,8 @@ let YEAR = 365.25 * 86400
 let fm = FileManager.default
 let HOME = NSHomeDirectory()
 let STATE = ProcessInfo.processInfo.environment["TRIAGE_DIR"] ?? HOME + "/Library/Application Support/Contacts Triage"
-let DEFAULT_MESSAGE = "Happy holidays!"
+let BUILTIN_MESSAGE = "Happy holidays, {first name}!"
+var DEFAULT_MESSAGE: String { UserDefaults.standard.string(forKey: "defaultMessage") ?? BUILTIN_MESSAGE }
 let store = CNContactStore()
 
 // MARK: - small helpers
@@ -127,6 +128,13 @@ let fetchKeys: [CNKeyDescriptor] = [CNContactIdentifierKey, CNContactGivenNameKe
 func label(_ l: String?) -> String { l.map { CNLabeledValue<NSString>.localizedString(forLabel: $0).lowercased() } ?? "" }
 
 var historyAvailable = true
+var MESSAGES_DB = ProcessInfo.processInfo.environment["TRIAGE_MESSAGES_DB"] ?? HOME + "/Library/Messages/chat.db"
+var WHATSAPP_DB = ProcessInfo.processInfo.environment["TRIAGE_WHATSAPP_DB"] ?? HOME + "/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
+/// Whether this Mac lets the app read Messages (Full Disk Access). A missing database counts as readable.
+func canReadMessages() -> Bool {
+    guard fm.fileExists(atPath: MESSAGES_DB) else { return true }
+    return (try? DB(MESSAGES_DB).rows("select 1 from message limit 1")) != nil
+}
 
 func scan() throws -> [J] {
     var people: [J] = []
@@ -167,7 +175,7 @@ func scan() throws -> [J] {
     // iMessage / SMS (needs Full Disk Access)
     historyAvailable = true
     do {
-        let im = try DB(HOME + "/Library/Messages/chat.db")
+        let im = try DB(MESSAGES_DB)
         var chats = [Int64: J]()
         for r in try im.rows("select ROWID, chat_identifier, style from chat") { chats[r["ROWID"] as! Int64] = r }
         var handles = [Int64: String]()
@@ -195,7 +203,7 @@ func scan() throws -> [J] {
     } catch { historyAvailable = false }
 
     // WhatsApp for Mac (optional)
-    if let wa = try? DB(HOME + "/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite") {
+    if let wa = try? DB(WHATSAPP_DB) {
         func waOwners(_ jid: String?, _ name: String?) -> [String] {
             var o: [String] = []
             if let j = jid, j.hasSuffix("@s.whatsapp.net") { o = owners(String(j.split(separator: "@")[0])) }
@@ -369,29 +377,136 @@ func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, 
     return (false, err?[NSAppleScript.errorMessage] as? String ?? "failed", n)
 }
 
-func backupAll() throws -> String {
+let BACKUP_ROOT = ENV["TRIAGE_BACKUP_DIR"] ?? HOME + "/Documents/Contacts Triage Backups"
+var lastBackup: String?
+
+func csvField(_ s: String) -> String {
+    s.contains(where: { ",\"\n\r".contains($0) }) ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
+}
+
+/// Backs up EVERY contact, in plain text, to a new dated folder (Documents › Contacts Triage Backups by default):
+/// "All Contacts.vcf" (vCard, double-click to restore into Contacts, photos included), "All Contacts.csv" (opens in
+/// Numbers or Excel) and a README. Returns the folder. Contact notes can't be read by apps without Apple's approval.
+func backupAll(withMessages: Bool = false) throws -> String {
     let keys: [CNKeyDescriptor] = [CNContactVCardSerialization.descriptorForRequiredKeys(), CNContactImageDataKey as CNKeyDescriptor]
     var all: [CNContact] = []
     let req = CNContactFetchRequest(keysToFetch: keys); req.unifyResults = false
     try store.enumerateContacts(with: req) { c, _ in all.append(c) }
-    // Apple's vCard export leaves photos out, so add each contact's photo back as a PHOTO line.
-    var data = Data()
+    var vcf = Data()
+    var csv = "First,Middle,Last,Nickname,Organization,Job Title,Phones,Emails,Addresses,Birthday,Websites,Related People,Identifier\r\n"
+    func has(_ c: CNContact, _ k: String) -> Bool { c.isKeyAvailable(k) }
+    func lbl(_ l: String?) -> String { l.map { CNLabeledValue<NSString>.localizedString(forLabel: $0) } ?? "" }
+    func item(_ l: String?, _ v: String) -> String { let t = lbl(l); return t.isEmpty ? v : "\(t): \(v)" }
     for c in all {
+        // Apple's vCard export leaves photos out, so add each contact's photo back as a PHOTO line.
         var card = String(decoding: try CNContactVCardSerialization.data(with: [c]), as: UTF8.self)
         if let img = c.imageData, let r = card.range(of: "END:VCARD", options: .backwards) {
             let b64 = img.base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
                 .replacingOccurrences(of: "\r\n", with: "\r\n ")
             card.replaceSubrange(r, with: "PHOTO;ENCODING=b;TYPE=JPEG:" + b64 + "\r\nEND:VCARD")
         }
-        data.append(Data(card.utf8))
+        vcf.append(Data(card.utf8))
+        let phones = has(c, CNContactPhoneNumbersKey) ? c.phoneNumbers.map { item($0.label, $0.value.stringValue) } : []
+        let emails = has(c, CNContactEmailAddressesKey) ? c.emailAddresses.map { item($0.label, $0.value as String) } : []
+        let addrs = has(c, CNContactPostalAddressesKey) ? c.postalAddresses.map {
+            item($0.label, CNPostalAddressFormatter.string(from: $0.value, style: .mailingAddress).replacingOccurrences(of: "\n", with: ", ")) } : []
+        let urls = has(c, CNContactUrlAddressesKey) ? c.urlAddresses.map { item($0.label, $0.value as String) } : []
+        let rel = has(c, CNContactRelationsKey) ? c.contactRelations.map { item($0.label, $0.value.name) } : []
+        var bday = ""
+        if has(c, CNContactBirthdayKey), let b = c.birthday, let m = b.month, let d = b.day {
+            bday = b.year.map { String(format: "%04d-%02d-%02d", $0, m, d) } ?? String(format: "--%02d-%02d", m, d)
+        }
+        let row = [c.givenName, has(c, CNContactMiddleNameKey) ? c.middleName : "", c.familyName, has(c, CNContactNicknameKey) ? c.nickname : "",
+                   c.organizationName, has(c, CNContactJobTitleKey) ? c.jobTitle : "", phones.joined(separator: "; "), emails.joined(separator: "; "),
+                   addrs.joined(separator: "; "), bday, urls.joined(separator: "; "), rel.joined(separator: "; "), c.identifier]
+        csv += row.map(csvField).joined(separator: ",") + "\r\n"
     }
-    let stamp = { () -> String in let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"; return f.string(from: Date()) }()
-    let dir = ENV["TRIAGE_BACKUP_DIR"] ?? HOME + "/Documents"
-    let f = dir + "/contacts-backup-\(stamp).vcf"
-    try data.write(to: URL(fileURLWithPath: f))
-    guard data.count > 0 else { throw NoAccess(message: "empty backup") }
-    return f
+    guard !vcf.isEmpty || all.isEmpty else { throw NoAccess(message: "empty backup") }
+    let stamp = { () -> String in let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"; return f.string(from: Date()) }()
+    let dir = BACKUP_ROOT + "/" + stamp
+    try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try vcf.write(to: URL(fileURLWithPath: dir + "/All Contacts.vcf"))
+    try Data(("\u{FEFF}" + csv).utf8).write(to: URL(fileURLWithPath: dir + "/All Contacts.csv"))   // BOM so Excel reads accents
+    try Data("""
+        Backup of all \(all.count) contacts on this Mac, made by Contacts Triage on \(stamp).
+
+        All Contacts.vcf   every contact as a vCard, photos included. To restore, double-click it (or drag it onto the
+                           Contacts app). Contacts may ask whether to import duplicates.
+        All Contacts.csv   the same contacts as a spreadsheet you can read in Numbers, Excel or any text editor.
+
+        Contact notes aren't included: macOS doesn't let apps read them without Apple's approval.
+
+        """.utf8).write(to: URL(fileURLWithPath: dir + "/README.txt"))
+    if withMessages { try exportMessages(all, to: dir + "/Messages") }
+    lastBackup = dir
+    return dir
 }
+
+/// One plain-text file per person with their whole one-to-one iMessage/SMS and WhatsApp history, oldest first.
+/// Group chats are left out. Reads the databases read-only; needs Full Disk Access.
+func exportMessages(_ contacts: [CNContact], to dir: String) throws {
+    var byPhone = [String: [Int]](), byEmail = [String: [Int]]()
+    for (i, c) in contacts.enumerated() {
+        if c.isKeyAvailable(CNContactPhoneNumbersKey) { for p in c.phoneNumbers { let n = nphone(p.value.stringValue); if !n.isEmpty { byPhone[n, default: []].append(i) } } }
+        if c.isKeyAvailable(CNContactEmailAddressesKey) { for e in c.emailAddresses { byEmail[(e.value as String).lowercased(), default: []].append(i) } }
+    }
+    func owners(_ h: String) -> [Int] { h.contains("@") ? byEmail[h.lowercased()] ?? [] : byPhone[nphone(h)] ?? [] }
+    var lines = [Int: [(Double, String)]]()   // contact index -> (time, line)
+    let tf = DateFormatter(); tf.dateFormat = "yyyy-MM-dd HH:mm"
+    func add(_ i: Int, _ ts: Double, _ chan: String, _ me: Bool, _ t: String) {
+        lines[i, default: []].append((ts, "\(tf.string(from: Date(timeIntervalSince1970: ts)))  \(chan)  \(me ? "Me" : "Them"): \(t)"))
+    }
+    if fm.fileExists(atPath: MESSAGES_DB) {
+        let im = try DB(MESSAGES_DB)
+        var chats = [Int64: String]()
+        for r in try im.rows("select ROWID, chat_identifier from chat where style = 45") { chats[r["ROWID"] as! Int64] = str(r["chat_identifier"]) ?? "" }
+        try im.each("""
+            select m.date, m.is_from_me, m.text, m.attributedBody, m.service, m.associated_message_type amt, m.cache_has_attachments att, j.chat_id
+            from message m join chat_message_join j on j.message_id = m.ROWID where m.item_type = 0
+            """) { r in
+            guard let cid = r["chat_id"] as? Int64, let h = chats[cid], let date = num(r["date"]), (num(r["amt"]) ?? 0) == 0 else { return }
+            var t = clean(body(str(r["text"]), r["attributedBody"] as? Data)); if t.isEmpty && (num(r["att"]) ?? 0) != 0 { t = "[attachment]" }
+            if t.isEmpty { return }
+            let ts = (date > 1e12 ? date / 1e9 : date) + APPLE
+            for i in owners(h) { add(i, ts, str(r["service"]) ?? "iMessage", (num(r["is_from_me"]) ?? 0) != 0, t) }
+        }
+    }
+    if let wa = try? DB(WHATSAPP_DB) {
+        var sess = [Int64: String]()
+        for r in (try? wa.rows("select Z_PK, ZCONTACTJID from ZWACHATSESSION where ZSESSIONTYPE = 0")) ?? [] { sess[r["Z_PK"] as! Int64] = str(r["ZCONTACTJID"]) ?? "" }
+        try? wa.each("select ZCHATSESSION, ZTEXT, ZISFROMME, ZMESSAGEDATE from ZWAMESSAGE where ZMESSAGEDATE is not null and ZTEXT is not null") { r in
+            guard let sid = r["ZCHATSESSION"] as? Int64, let jid = sess[sid], jid.hasSuffix("@s.whatsapp.net"), let d = num(r["ZMESSAGEDATE"]) else { return }
+            let t = clean(str(r["ZTEXT"])); if t.isEmpty { return }
+            for i in owners(String(jid.split(separator: "@")[0])) { add(i, d + APPLE, "WhatsApp", (num(r["ZISFROMME"]) ?? 0) != 0, t) }
+        }
+    }
+    try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    var used = Set<String>()
+    for (i, ls) in lines {
+        let c = contacts[i]
+        var name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+        if name.isEmpty { name = c.organizationName.isEmpty ? "No name" : c.organizationName }
+        var file = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        if used.contains(file) { file += " (\(c.identifier.prefix(8)))" }
+        used.insert(file)
+        let head = "\(name)\n" + (c.isKeyAvailable(CNContactPhoneNumbersKey) ? c.phoneNumbers.map { $0.value.stringValue } : []).joined(separator: ", ") + "\n\n"
+        try Data((head + ls.sorted { $0.0 < $1.0 }.map(\.1).joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: dir + "/" + file + ".txt"))
+    }
+}
+
+/// The "also save message history" checkbox shown under a backup dialog. Off until the user turns it on once.
+func historyCheckbox() -> NSButton {
+    let b = NSButton(checkboxWithTitle: "Also save message history (one text file per person)", target: nil, action: nil)
+    let ok = canReadMessages()
+    b.state = ok && UserDefaults.standard.bool(forKey: "backupMessages") ? .on : .off
+    b.isEnabled = ok
+    if !ok { b.title += " · needs Full Disk Access" }
+    b.toolTip = "Your full iMessage, SMS and WhatsApp conversations, in plain text in the backup folder. If Documents syncs to iCloud, they go there too."
+    b.sizeToFit(); return b
+}
+func rememberCheckbox(_ b: NSButton) -> Bool { let on = b.state == .on; if b.isEnabled { UserDefaults.standard.set(on, forKey: "backupMessages") }; return on }
+
+func revealBackup() { if let b = lastBackup { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: b + "/All Contacts.vcf")]) } }
 
 func deleteContact(_ id: String) -> (Bool, String) {
     if ENV["TRIAGE_FAKE_DELETE"] != nil { return (true, "(simulated)") }
@@ -430,19 +545,22 @@ func applyPlan(window: NSWindow?) -> String {
     let p = makePlan()
     var o = planText(p)
     if p.sends.isEmpty && p.deletes.isEmpty { return o + "\nNothing to send or delete." }
+    var withMessages = ENV["TRIAGE_BACKUP_MESSAGES"] != nil
     var go = ENV["TRIAGE_AUTO_CONFIRM"] != nil && ENV["TRIAGE_FAKE_SEND"] != nil   // tests only: never with real sending
     if !go { DispatchQueue.main.sync {
         let a = NSAlert()
         a.messageText = "Send \(p.sends.count) text\(p.sends.count == 1 ? "" : "s") and delete \(p.deletes.count) contact\(p.deletes.count == 1 ? "" : "s")?"
-        a.informativeText = (p.deletes.isEmpty ? "" : "A backup of all your contacts is saved to your Documents folder first. Double-click it to restore.\n\n")
+        a.informativeText = (p.deletes.isEmpty ? "" : "First, every contact is backed up as plain text (a vCard file and a CSV spreadsheet) to \((BACKUP_ROOT as NSString).abbreviatingWithTildeInPath). To restore, double-click the vCard file.\n\n")
             + "Texts go out through Messages. This can't be undone."
         a.addButton(withTitle: "Cancel"); a.addButton(withTitle: p.deletes.isEmpty ? "Send" : p.sends.isEmpty ? "Delete" : "Send and Delete")
+        let box = historyCheckbox(); if !p.deletes.isEmpty { a.accessoryView = box }
         a.alertStyle = .warning
         go = a.runModal() == .alertSecondButtonReturn
+        if go && !p.deletes.isEmpty { withMessages = rememberCheckbox(box) }
     } }
     if !go { return o + "\nCancelled: nothing was sent or deleted." }
     if !p.deletes.isEmpty {
-        do { o += "\nBackup of every contact: \(try backupAll()) (double-click it to restore)\n" }
+        do { o += "\nBackup of every contact: \(try backupAll(withMessages: withMessages))/All Contacts.vcf and All Contacts.csv\(withMessages ? ", message history in Messages/" : "") (double-click the .vcf to restore)\n" }
         catch { return o + "\nBackup failed, nothing changed: \(error.localizedDescription)" }
     }
     func record(_ step: String, _ c: J, _ ok: Bool, _ detail: String) {
@@ -630,6 +748,9 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             let pane = ["fda": "Privacy_AllFiles", "contacts": "Privacy_Contacts", "automation": "Privacy_Automation"][b["pane"] as? String ?? ""] ?? "Privacy_AllFiles"
             DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) }
             return (json(["ok": true]), "application/json", 200)
+        case ("POST", "/api/reveal-backup"):
+            DispatchQueue.main.async { revealBackup() }
+            return (json(["ok": lastBackup != nil]), "application/json", 200)
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
             return (Data(applyPlan(window: window).utf8), "text/plain", 200)
@@ -672,7 +793,7 @@ final class WebView: WKWebView {
     }
 }
 
-final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSTextFieldDelegate {
     var window: NSWindow!
     var web: WKWebView!
     let scheme = Scheme()
@@ -680,6 +801,70 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     @objc func zoomOut(_ s: Any?) { setZoom(web.pageZoom / 1.15) }
     @objc func actualSize(_ s: Any?) { setZoom(1) }
     func setZoom(_ z: CGFloat) { web.pageZoom = min(3, max(0.5, z)); UserDefaults.standard.set(Double(web.pageZoom), forKey: "zoom") }
+    // Settings: the default text, with {first name}, a live preview and a reset.
+    var settings: NSWindow?, msgField: NSTextField!, preview: NSTextField!
+    @objc func openSettings(_ s: Any?) {
+        if let w = settings { w.makeKeyAndOrderFront(nil); return }
+        let title = NSTextField(labelWithString: "Default text")
+        title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        msgField = NSTextField(string: DEFAULT_MESSAGE); msgField.placeholderString = BUILTIN_MESSAGE
+        msgField.delegate = self; msgField.setAccessibilityLabel("Default text")
+        let help = NSTextField(wrappingLabelWithString: "Filled in on each card; you can still change it per person. {first name} becomes the person's first name.")
+        help.textColor = .secondaryLabelColor; help.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        preview = NSTextField(wrappingLabelWithString: ""); preview.textColor = .secondaryLabelColor
+        let reset = NSButton(title: "Reset to Default", target: self, action: #selector(resetMessage(_:)))
+        let stack = NSStackView(views: [title, msgField, help, preview, reset])
+        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        msgField.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        help.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        preview.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        w.title = "Settings"; w.contentView = stack; w.isReleasedWhenClosed = false; w.center()
+        settings = w; updatePreview(); w.makeKeyAndOrderFront(nil)
+    }
+    func updatePreview() {
+        let m = msgField.stringValue.trimmingCharacters(in: .whitespaces)
+        preview.stringValue = m.isEmpty ? "Preview: (no text; Enter keeps people without texting them)"
+            : "Preview for Ada Lovelace: \u{201c}" + m.replacingOccurrences(of: "{first name}", with: "Ada", options: .caseInsensitive) + "\u{201d}"
+    }
+    func saveMessage(_ m: String) {
+        if m == BUILTIN_MESSAGE { UserDefaults.standard.removeObject(forKey: "defaultMessage") } else { UserDefaults.standard.set(m, forKey: "defaultMessage") }
+        lock.lock(); var d = loadCards(); d["message"] = m; writeAtomic(json(d), path("cards.json")); lock.unlock()
+        let lit = String(data: try! JSONSerialization.data(withJSONObject: [m]), encoding: .utf8)!   // a JSON string literal for the page
+        web.evaluateJavaScript("window.appSetDefault && appSetDefault(\(lit)[0])")
+    }
+    func controlTextDidChange(_ n: Notification) { updatePreview(); saveMessage(msgField.stringValue.trimmingCharacters(in: .whitespaces)) }
+    @objc func resetMessage(_ s: Any?) { msgField.stringValue = BUILTIN_MESSAGE; updatePreview(); saveMessage(BUILTIN_MESSAGE) }
+
+    @objc func backupNow(_ s: Any?) {
+        let ask = NSAlert()
+        ask.messageText = "Back up all your contacts?"
+        ask.informativeText = "Saves every contact as plain text (a vCard file you can double-click to restore, and a CSV spreadsheet) in \((BACKUP_ROOT as NSString).abbreviatingWithTildeInPath)."
+        let box = historyCheckbox(); ask.accessoryView = box
+        ask.addButton(withTitle: "Back Up"); ask.addButton(withTitle: "Cancel")
+        guard ask.runModal() == .alertFirstButtonReturn else { return }
+        let withMessages = rememberCheckbox(box)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = Result { try backupAll(withMessages: withMessages) }
+            DispatchQueue.main.async {
+                let a = NSAlert()
+                switch r {
+                case .success(let dir):
+                    a.messageText = "All your contacts are backed up"
+                    a.informativeText = "Saved as plain text (All Contacts.vcf and All Contacts.csv\(withMessages ? ", plus a Messages folder with one file per person" : "")) in \((dir as NSString).abbreviatingWithTildeInPath). To restore, double-click All Contacts.vcf."
+                    a.addButton(withTitle: "Show in Finder"); a.addButton(withTitle: "OK")
+                    if a.runModal() == .alertFirstButtonReturn { revealBackup() }
+                case .failure(let e):
+                    a.messageText = "Backup failed"; a.informativeText = e.localizedDescription; a.runModal()
+                }
+            }
+        }
+    }
+    @objc func showBackups(_ s: Any?) {
+        try? fm.createDirectory(atPath: BACKUP_ROOT, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: BACKUP_ROOT))
+    }
     @objc func find(_ s: Any?) { web.evaluateJavaScript("window.appFind && appFind()") }
     @objc func undoAction(_ s: Any?) { web.evaluateJavaScript("window.appUndo && appUndo()") }
     @objc func help(_ s: Any?) { NSWorkspace.shared.open(URL(string: "https://koerschner.com/contacts-triage/")!) }
@@ -761,6 +946,8 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Contacts Triage", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",").target = self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide Contacts Triage", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
@@ -769,6 +956,9 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         appItem.submenu = appMenu
         let fileItem = NSMenuItem(); main.addItem(fileItem)
         let file = NSMenu(title: "File")
+        file.addItem(withTitle: "Back Up All Contacts…", action: #selector(backupNow(_:)), keyEquivalent: "b").target = self
+        file.addItem(withTitle: "Show Backups in Finder", action: #selector(showBackups(_:)), keyEquivalent: "").target = self
+        file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = file
         let editItem = NSMenuItem(); main.addItem(editItem)
@@ -850,6 +1040,38 @@ if CommandLine.arguments.contains("--self-test") {
         setenv("TRIAGE_FAKE_SEND", "deny", 1); out = applyPlan(window: nil)
         check("not allowed to control Messages explains", (out.contains("isn't allowed to control Messages") && out.contains("Automation"), ""))
         setenv("TRIAGE_FAKE_SEND", "ok", 1)
+        do {   // message history, from a made-up Messages database
+            let fake = path("test-chat.db"); var h: OpaquePointer?
+            sqlite3_open(fake, &h)
+            let now = Int64((Date().timeIntervalSince1970 - APPLE - 3600) * 1e9)
+            sqlite3_exec(h, """
+                create table chat (ROWID integer primary key, chat_identifier text, style integer);
+                create table message (ROWID integer primary key, date integer, is_from_me integer, text text, attributedBody blob, service text,
+                  associated_message_type integer, handle_id integer, cache_has_attachments integer, item_type integer);
+                create table chat_message_join (chat_id integer, message_id integer);
+                insert into chat values (1, '+14085550101', 45);
+                insert into message values (1, \(now), 0, 'Dinner Friday?', null, 'iMessage', 0, 1, 0, 0);
+                insert into message values (2, \(now + 60_000_000_000), 1, 'Yes, see you then', null, 'iMessage', 0, 1, 0, 0);
+                insert into chat_message_join values (1, 1); insert into chat_message_join values (1, 2);
+                """, nil, nil, nil)
+            sqlite3_close(h)
+            MESSAGES_DB = fake; WHATSAPP_DB = path("none.sqlite")
+            let dir = try backupAll(withMessages: true)
+            let txt = (try? String(contentsOfFile: dir + "/Messages/Zz Self-Test Contacts Triage.txt", encoding: .utf8)) ?? ""
+            check("backup with messages: one file per person", (txt.contains("Them: Dinner Friday?") && txt.contains("Me: Yes, see you then"),
+                  ((try? fm.contentsOfDirectory(atPath: dir + "/Messages")) ?? []).joined(separator: ", ")))
+            check("backup with messages: only people with messages", (((try? fm.contentsOfDirectory(atPath: dir + "/Messages")) ?? []).count == 1, ""))
+        } catch { check("backup with messages", (false, "\(error)")) }
+        do {
+            let dir = try backupAll()
+            var count = 0; try store.enumerateContacts(with: { let r = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor]); r.unifyResults = false; return r }()) { _, _ in count += 1 }
+            let vcf = try CNContactVCardSerialization.contacts(with: Data(contentsOf: URL(fileURLWithPath: dir + "/All Contacts.vcf")))
+            let csv = try String(contentsOfFile: dir + "/All Contacts.csv", encoding: .utf8)
+            let rows = csv.components(separatedBy: "\r\n").filter { !$0.isEmpty }.count - 1   // fields with line breaks are quoted, never split rows here
+            check("backup: vCard has every contact", (vcf.count == count, "\(vcf.count) of \(count)"))
+            check("backup: CSV has every contact", (rows >= count && csv.contains("Zz Self-Test"), "\(rows) rows"))
+            check("backup: README", (fm.fileExists(atPath: dir + "/README.txt"), ""))
+        } catch { check("backup", (false, "\(error)")) }
         queue(n.identifier, "delete"); out = applyPlan(window: nil)
         check("apply deletes (with backup)", (out.contains("ok   delete Zz Self-Test") && out.contains("Backup of every contact"), ""))
         check("deleted card leaves the list", (!((loadCards()["cards"] as? [J]) ?? []).contains { $0["id"] as? String == n.identifier }, ""))

@@ -15,7 +15,7 @@ cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name=
               cls=None if MODE == 'nohistory' else CLS[i % 4], kind='person', summary='' if MODE == 'nohistory' else 'Last talked %d days ago on iMessage' % i,
               to=dict(handle='+1408555%04d' % (i % 10000), service='auto'), last=None if MODE == 'nohistory' else dict(ts=now - i * 86400, channel='iMessage'),
               threads={}, calls=None) for i in range(N)]
-data = dict(generated='2026-12-29T00:00:00', message='Happy holidays!', history=MODE != 'nohistory', cards=cards)
+data = dict(generated='2026-12-29T00:00:00', message='Happy holidays, {first name}!', history=MODE != 'nohistory', cards=cards)
 dec, prog, lock = {}, dict(running=False, text='', cancel=False), threading.Lock()
 
 class H(BaseHTTPRequestHandler):
