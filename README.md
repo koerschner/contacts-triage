@@ -1,18 +1,19 @@
 Claude Opus, assisting Nathan:
 > # Contacts Triage
 >
-> A Mac app for cleaning out your contacts. It shows them one at a time, with when you last talked and what was said (iMessage, SMS, WhatsApp, calls), so you can keep, text or delete each one. When you're done, it sends the texts through Messages and deletes the contacts you dropped, after backing up every contact as plain text.
+> A Mac app for cleaning out your contacts. It merges duplicates, then shows your contacts one at a time, with when you last talked and what was said (iMessage, SMS, WhatsApp, calls), so you can keep, text or delete each one. When you're done, it sends the texts through Messages and deletes the contacts you dropped, after saving them to a CSV file.
 >
 > Download: https://koerschner.com/contacts-triage/ (signed and notarized, macOS 13 or later, Apple silicon and Intel).
 >
 > ## Use it
 >
 > 1. Open the DMG and drag Contacts Triage to Applications, then open it and allow Contacts.
-> 2. Optional: to see message history, turn on Contacts Triage under System Settings › Privacy & Security › Full Disk Access, then reopen it. Without it, the cards still work; they just can't show when you last talked.
-> 3. Swipe through the cards (keys below). Every decision is written as you go to `~/Documents/Contacts Triage/decisions.csv`, one row per contact (name, next step: text, keep or delete, the message, when, and what happened). The app reads it back when it opens, so you can stop and pick up later.
-> 4. When every contact has a decision, a recap opens with three buttons: **Send messages**, **Delete contacts** and **Export contacts to delete**. Each asks first, shows progress and can be stopped. Before deleting, the contacts go to `~/Documents/Contacts Triage/contacts-to-delete.csv` with all their details, so you can add them back (Contacts › File › Import). Those two files are the only things the app writes.
+> 2. Optional: to see message history, turn on Contacts Triage under System Settings › Privacy & Security › Full Disk Access, then reopen it.
+> 3. If some people have more than one card (same number, email or name), the app opens on a duplicates page: merge each group (every number, email and detail is kept), skip it, or merge them all. Where the cards already have different decisions, you choose which one the merged card gets.
+> 4. Swipe through the cards (keys below), most recent conversation first. Each decision is written as you go to `~/Documents/Contacts Triage/contact-decisions-yyyymmdd.csv`, one row per contact (name, next step: text, keep or delete, the message, when, and what happened). The app reads it back when it opens.
+> 5. When every contact has a decision, the recap opens: **Send messages**, **Delete contacts** and **Export contacts to delete**. Each asks first, shows progress and can be stopped. Contacts are saved with all their details to `~/Documents/Contacts Triage/old-contacts-yyyymmdd.csv` before they're deleted, so you can add them back (Contacts › File › Import).
 >
-> Texts go out through Messages: iMessage first, SMS if that fails. WhatsApp is never sent automatically; each card has an "open in WhatsApp" link. Settings (⌘,) holds the default text, where `{first name}` becomes each person's first name.
+> Those two CSV files are the only files the app writes; each keeps the date it was first written. Texts go out through Messages: iMessage first, SMS if that fails. WhatsApp is never sent automatically; each card has an "open in WhatsApp" link. Settings (⌘,) holds the default text, where `{first name}` becomes each person's first name.
 >
 > ## Keys
 >
@@ -47,14 +48,10 @@ Claude Opus, assisting Nathan:
 >
 > ## Tests
 >
-> - `python3 -m unittest discover -s tests -v`: the Python version against a fake Contacts and Messages library. If `mac/build/` has the app, also its `--scan` and `--self-test` (adds, edits and deletes one throwaway contact named "Zz Self-Test", sends with simulated sending, and checks both CSV files).
-> - `PLAYWRIGHT_FROM=<folder with playwright> node tests/ui/ui_test.mjs`: the page in headless WebKit against `tests/ui/mock_app.py` (light and dark, keys, Find, undo, the recap, progress and Stop, empty and error states, 20,000 contacts, 200% zoom).
+> - `python3 -m unittest discover -s tests -v`: the Python version against a fake Contacts and Messages library. If `mac/build/` has the app, also its `--scan` and `--self-test` (adds, edits and deletes one throwaway contact named "Zz Self-Test", sends with simulated sending, and checks both CSV files and merging two throwaway duplicates).
+> - `PLAYWRIGHT_FROM=<folder with playwright> node tests/ui/ui_test.mjs`: the page in headless WebKit against `tests/ui/mock_app.py` (light and dark, keys, Find, undo, the duplicates page, the recap, progress and Stop, empty and error states, 20,000 contacts, 200% zoom).
 > - The "Intel check" workflow runs a shipped DMG on an Intel Mac.
 >
 > ## Privacy
 >
-> Everything stays on your Mac. The app makes no network requests; it reads your Contacts, and with Full Disk Access your Messages, WhatsApp and call history, read-only. The only changes are the edits, texts and deletions you confirm, and the two CSV files above.
->
-> ## How "live" is decided
->
-> Live: a message or call in the last 6 months. Warm: 6 months to 2 years. Stale: 2 to 5 years, or only a shared group chat. Dead: over 5 years, or nothing at all. A thread where they never wrote back counts as stale.
+> Everything stays on your Mac. The app makes no network requests; it reads your Contacts, and with Full Disk Access your Messages, WhatsApp and call history, read-only. The only changes are the edits, texts and deletions you confirm, and the two CSV files.

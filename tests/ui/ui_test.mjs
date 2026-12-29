@@ -82,14 +82,27 @@ const ok = (name) => console.log("ok  ", name);
   await pg.waitForSelector("#nm");
   for (const k of ["k", "d", "Enter"]) { await pg.keyboard.press(k); await pg.waitForTimeout(250); }
   await pg.waitForFunction(() => document.body.classList.contains("rv"), null, { timeout: 3000 });
-  assert.equal(await pg.textContent("#recaph"), "Every contact has a decision");
+  assert.ok(await pg.isHidden("#rvnote"), "no helper line on the recap");
   assert.equal(await pg.textContent("#sendbtn"), "Send messages (1)");
   assert.equal(await pg.textContent("#delbtn"), "Delete contacts (1)");
   assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/recap.png` });
   await done(); ok("recap opens when every contact has a decision"); }
+{ const { pg, errors, done } = await page("dups");   // duplicates come first
+  await pg.waitForFunction(() => document.body.classList.contains("mg"));
+  assert.equal(await pg.textContent("#mtitle"), "Duplicates (2)");
+  assert.equal(await pg.textContent("#mergeall"), "Merge all (1)", "a conflict isn't merged until you choose");
+  const conflict = pg.locator(".mg-g").nth(1);
+  assert.ok(await conflict.locator("[data-merge]").isDisabled());
+  await conflict.locator('[data-choose="keep"]').click();
+  assert.equal(await pg.textContent("#mergeall"), "Merge all (2)");
+  if (shots) await pg.screenshot({ path: `${shots}/merge.png` });
+  await pg.click("#mergeall");
+  await pg.waitForFunction(() => !document.body.classList.contains("mg"), null, { timeout: 5000 });
+  assert.match(await pg.textContent("#count"), /of 4/, "4 cards left after 2 merges");
+  assert.deepEqual(errors, []); await done(); ok("merge page: proposals, conflict choice, merge all, then the queue"); }
 { const { pg, errors, done } = await page("nohistory");
   await pg.waitForSelector("#nm");
-  assert.match(await pg.textContent(".banner"), /Message history is off/);
+  assert.equal(await pg.textContent(".banner"), "Turn on message history");
   assert.equal(await pg.locator('.chip[data-f="dead"]').count(), 0, "no fake 'dead' bucket without history");
   assert.equal(await pg.locator(".status .cls").count(), 0);
   assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/nohistory.png` });

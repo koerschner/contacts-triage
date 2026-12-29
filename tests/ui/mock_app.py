@@ -7,7 +7,7 @@ from pathlib import Path
 
 PORT, MODE = int(sys.argv[1]), sys.argv[2]
 HTML = (Path(__file__).resolve().parents[2] / 'index.html').read_text().replace('<body>', '<body data-runner data-app>', 1)
-N = {'normal': 30, 'small': 3, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
+N = {'normal': 30, 'small': 3, 'dups': 6, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
 CLS = ['live', 'warm', 'stale', 'dead']
 now = time.time()
 cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name='Person', last_name='%05d' % i, job='', company=False,
@@ -17,6 +17,19 @@ cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name=
               threads={}, calls=None) for i in range(N)]
 data = dict(generated='2026-12-29T00:00:00', message='Happy holidays, {first name}!', history=MODE != 'nohistory', cards=cards)
 dec, prog, lock = {}, dict(running=False, text='', cancel=False), threading.Lock()
+groups = []
+if MODE == 'dups':   # two duplicate pairs: 0+1 (decisions agree), 2+3 (keep vs delete: a conflict)
+    for a, b in ((0, 1), (2, 3)): cards[b]['phones'] = cards[a]['phones']; groups.append([cards[a]['id'], cards[b]['id']])
+    dec.update({cards[0]['id']: dict(action='keep', name='a', message='', ts=1), cards[1]['id']: dict(action='keep', name='b', message='', ts=2),
+                cards[2]['id']: dict(action='keep', name='c', message='', ts=3), cards[3]['id']: dict(action='delete', name='d', message='', ts=4)})
+def proposals():
+    byid = {c['id']: c for c in cards}; out = []
+    for ids in groups:
+        ds = {dec[i]['action'] for i in ids if i in dec}
+        out.append(dict(ids=sorted(ids), cards=[dict(id=i, name=byid[i]['name'], phones=byid[i]['phones'], emails=[], decision=dec.get(i)) for i in ids],
+                        merged=dict(name=byid[ids[0]]['name'], phones=[byid[ids[0]]['phones'][0]['number']], emails=[]), conflict=len(ds) > 1,
+                        decision=dec.get(ids[0]) if len(ds) == 1 else None))
+    return out
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -30,6 +43,7 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/cards': return self.out(data)
         if p == '/api/decisions': return self.out(dec)
         if p == '/api/progress': return self.out(dict(running=prog['running'], text=prog['text']))
+        if p == '/api/merges': return self.out(proposals())
         if p == '/api/dry-run': return self.out('DRY RUN: %d decided' % len(dec), 'text/plain')
         self.out({'error': 'not found'}, code=404)
     def do_POST(self):
@@ -45,6 +59,13 @@ class H(BaseHTTPRequestHandler):
                 if not dec: return self.out({'decisions': dec})
                 k = max(dec, key=lambda k: dec[k]['ts']); dec.pop(k)
             return self.out({'undone': k, 'decisions': dec})
+        if p in ('/api/merge', '/api/merge-skip'):
+            ids = sorted(b['ids']); g = next(x for x in groups if sorted(x) == ids); groups.remove(g)
+            if p == '/api/merge':
+                gone = ids[1]; cards[:] = [c for c in cards if c['id'] != gone]; dec.pop(gone, None)
+                if b.get('action'): dec[ids[0]] = dict(action=b['action'], name='m', message=b.get('message', ''), ts=time.time())
+            return self.out({'ok': True})
+        if p == '/api/confirm-merge-all': return self.out({'ok': True})
         if p == '/api/cancel': prog['cancel'] = True; return self.out({'ok': True})
         if p == '/api/open-settings': return self.out({'ok': True})
         if p == '/api/export-deletes': return self.out('Saved %d contacts to delete in ~/Documents/Contacts Triage/contacts-to-delete.csv.' % sum(d['action'] == 'delete' for d in dec.values()), 'text/plain')
