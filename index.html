@@ -17,6 +17,10 @@
   :focus-visible { outline:2px solid var(--biz); outline-offset:2px; border-radius:4px; }
   #q { display:none; width:150px; background:transparent; border:0; border-bottom:1px solid var(--faint); color:var(--fg); font:inherit; padding:2px 0; outline:none; }
   #q:focus { border-color:var(--fg); } body[data-runner] #q { display:inline-block; }
+  #recap { margin:6px 0 22px; } #recap h1 { font-size:30px; margin-bottom:14px; }
+  .acts { display:flex; gap:10px; flex-wrap:wrap; } .act { padding:10px 16px; border-radius:10px; background:var(--btn); font-size:15px; }
+  .act.pri { background:var(--fg); color:var(--bg); font-weight:600; } .act:disabled { opacity:.45; cursor:default; }
+  .done-tag { color:var(--live); font-size:12px; flex:none; } .done-tag.fail { color:var(--dead); }
   .banner { max-width:640px; margin:0 auto 14px; padding:10px 14px; border-radius:10px; background:var(--btn); font-size:14px; color:var(--fg); }
   .banner button { text-decoration:underline; text-underline-offset:3px; }
   @media (prefers-reduced-motion: reduce) { #card, #bar i, #toast { transition:none !important; } }
@@ -148,11 +152,13 @@
 <main><div id="card" role="region" aria-label="Contact" aria-live="polite"></div></main>
 <section id="review"><div class="in">
   <div id="rvbanner"></div>
+  <div id="recap" style="display:none"><h1 id="recaph"></h1>
+    <div class="acts"><button id="sendbtn" class="act pri"></button><button id="delbtn" class="act"></button><button id="expbtn" class="act"></button></div></div>
   <div class="tabs" id="tabs"></div>
   <p class="note" id="rvnote"></p>
   <div id="rows"></div>
   <div style="margin-top:22px"><button id="drybtn" style="text-decoration:underline;text-underline-offset:3px;font-size:13px">Dry run: show exactly what would be sent and deleted</button></div>
-  <div style="margin-top:10px"><button id="applybtn" style="display:none;font-weight:600;font-size:14px">Apply: send these texts and delete these contacts…</button> <button id="cancelbtn" style="display:none;margin-left:14px;font-size:14px;text-decoration:underline">Stop after this one</button></div>
+  <div style="margin-top:10px"><button id="cancelbtn" style="display:none;margin-left:14px;font-size:14px;text-decoration:underline">Stop after this one</button></div>
   <div id="dry"></div>
 </div></section>
 <footer>
@@ -320,6 +326,7 @@ async function decide(action) {
   post('/api/decision', {id:c.id, action, message, name:c.name}).then(r => { dec = r.decisions; header(); })
     .catch(() => { delete dec[c.id]; toast('Not saved: server unreachable'); });
   nextUndecided(); slide(action === 'delete' ? 'l' : action === 'message' ? 'r' : 'u');
+  if (APP && cur === '__done' && !query && cards.every(x => dec[x.id])) setTimeout(() => toggleReview(true), 350);   // the queue is done: recap
 }
 async function undo() {
   const r = await post('/api/undo', {}); if (!r.undone) return toast('Nothing to undo');
@@ -329,6 +336,15 @@ async function undo() {
 }
 function review() {
   header(); $('#rvbanner').innerHTML = historyBanner();
+  if (APP && !STATIC) {   // the recap: counts and the three actions
+    const left = cards.length - Object.keys(dec).filter(id => byId[id]).length;
+    const pend = a => Object.entries(dec).filter(([id, d]) => byId[id] && d.action === a && !/^(sent|deleted)/.test(d.done || '')).length;
+    const ns = pend('message'), nd = pend('delete');
+    $('#recaph').textContent = left ? `${left} contact${left === 1 ? '' : 's'} still to decide` : 'Every contact has a decision';
+    $('#sendbtn').textContent = `Send messages (${ns})`; $('#sendbtn').disabled = !ns;
+    $('#delbtn').textContent = `Delete contacts (${nd})`; $('#delbtn').disabled = !nd;
+    $('#expbtn').textContent = 'Export contacts to delete'; $('#expbtn').disabled = !nd;
+  }
   const groups = {message:[], delete:[], keep:[]};
   Object.entries(dec).sort((a,b) => b[1].ts - a[1].ts).forEach(([id,d]) => byId[id] && groups[d.action].push([byId[id], d]));
   const labels = {message:'Messages to send', delete:'Contacts to delete', keep:'Kept silently'};
@@ -336,11 +352,11 @@ function review() {
     `<span style="flex:1"></span><span style="color:var(--dim);font-size:13px">${cards.length - Object.keys(dec).length} not reviewed (left alone)</span>`;
   $('#rvnote').textContent = STATIC
     ? {message:'Edit any text in place, then tap send now: Messages opens with it filled in.', delete:'Nothing is deleted from your phone. How to remove them is below.', keep:'These stay in your contacts and get no message.'}[tab]
-    : {message:`Edit any text in place. Nothing is sent until you ${APP ? 'press Apply below' : 'run apply'}.`, delete:`Nothing is deleted until you ${APP ? 'press Apply below' : 'run apply'}, which saves a backup first.`, keep:'These stay in Contacts and get no message.'}[tab];
+    : {message:`Edit any text in place. Nothing is sent until you ${APP ? 'press Send messages' : 'run apply'}.`, delete:`Nothing is deleted until you ${APP ? 'press Delete contacts, which first saves them to contacts-to-delete.csv' : 'run apply, which saves a backup first'}.`, keep:'These stay in Contacts and get no message.'}[tab];
   const handle = c => c.to ? `${c.to.handle} · ${c.to.service === 'auto' ? 'iMessage or SMS' : c.to.service}` : (c.phones[0]?.number || c.emails[0] || '');
   const hasWa = c => (c.threads && c.threads.wa) || c.wa;
   $('#rows').innerHTML = groups[tab].map(([c,d]) => `<div class="row" data-id="${esc(c.id)}">
-      <span class="n" title="${esc(c.name)}">${esc(c.name)}</span><span class="h" title="${esc(handle(c))}">${esc(handle(c))}</span>
+      <span class="n" title="${esc(c.name)}">${esc(c.name)}</span><span class="h" title="${esc(handle(c))}">${esc(handle(c))}</span>${d.done ? `<span class="done-tag ${/^failed/.test(d.done) ? 'fail' : ''}" title="${esc(d.done)}">${esc(d.done.split(' ')[0])}</span>` : ''}
       ${tab==='message' ? `<input value="${esc(d.message)}">` : `<span class="x">${esc(c.summary || c.who || '')}</span>`}
       ${tab==='message' && hasWa(c) && c.to && !c.to.handle.includes('@') ? `<a style="color:var(--dim);font-size:12px" target="_blank" rel="noreferrer" href="https://wa.me/${c.to.handle.replace(/\D/g,'')}?text=${encodeURIComponent(d.message)}">send on WhatsApp yourself</a>` : ''}
       ${tab==='message' && (TOUCH || STATIC) && c.to ? `<a style="color:var(--live);font-size:13px" data-sent="${esc(c.id)}" href="sms:${esc(c.to.handle)}&body=${encodeURIComponent(d.message)}">send now</a>` : ''}
@@ -355,21 +371,20 @@ window.appFind = () => { toggleReview(false); $('#q').focus(); $('#q').select();
 $('#q').addEventListener('input', () => { query = $('#q').value.trim().toLowerCase(); cur = null; render(); });
 window.appSetDefault = m => { DEFAULT = m; if (DATA) DATA.message = m; if (!document.body.classList.contains('rv') && !editing) render(); };
 window.appUndo = () => { const a = document.activeElement; if (a && a.tagName === 'INPUT') document.execCommand('undo'); else if (!editing && cards.length) undo(); };
-async function applyNow() {   // the Mac app asks for confirmation natively, then works through the plan; poll its progress
-  $('#applybtn').disabled = true; $('#dry').textContent = 'Waiting for you to confirm…';
+async function applyNow(what) {   // the Mac app asks for confirmation natively, then works through the list; poll its progress
+  document.querySelectorAll('.act').forEach(b => b.disabled = true); $('#dry').textContent = 'Waiting for you to confirm…';
   const poll = setInterval(() => fetch('/api/progress').then(r => r.json()).then(p => {
     if (p.running) { $('#cancelbtn').style.display = ''; $('#dry').textContent = p.text; } }).catch(() => {}), 500);
-  const x = await fetch('/api/apply', {method:'POST'}).then(r => r.text()).catch(e => 'Apply failed: ' + e);
-  clearInterval(poll); $('#cancelbtn').style.display = 'none'; $('#cancelbtn').textContent = 'Stop after this one'; $('#applybtn').disabled = false;
+  const x = await fetch('/api/apply', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({what})}).then(r => r.text()).catch(e => 'Failed: ' + e);
+  clearInterval(poll); $('#cancelbtn').style.display = 'none'; $('#cancelbtn').textContent = 'Stop after this one';
   const [d, nd] = await Promise.all([fetch('/api/cards').then(r => r.json()), fetch('/api/decisions').then(r => r.json())]);
   cards = d.cards; byId = {}; cards.forEach(c => byId[c.id] = c); dec = nd; review(); $('#dry').textContent = x;
-  if (/Backup of every contact: /.test(x)) $('#dry').insertAdjacentHTML('afterbegin', '<button data-reveal="1" style="font:14px -apple-system,sans-serif;text-decoration:underline;margin-bottom:10px">Show backup in Finder</button>\n');
 }
 function historyBanner() {   // the Mac app without Full Disk Access can't see messages, so it can't tell live from dead
   return DATA && DATA.history === false ? `<div class="banner">Message history is off, so every contact looks the same. To see when you last talked to each person,
     <button data-settings="fda">turn on Full Disk Access</button> for Contacts Triage, then quit and reopen it.</div>` : '';
 }
-function toggleReview(on) { document.body.classList.toggle('rv', on); $('#dry').textContent = ''; $('#drybtn').style.display = STATIC ? 'none' : ''; $('#applybtn').style.display = APP && !STATIC ? '' : 'none'; on ? (review(), STATIC && staticExport()) : render(); }
+function toggleReview(on) { document.body.classList.toggle('rv', on); $('#dry').textContent = ''; $('#drybtn').style.display = STATIC ? 'none' : ''; $('#recap').style.display = APP && !STATIC ? '' : 'none'; $('#drybtn').style.display = STATIC || APP ? 'none' : ''; on ? (review(), STATIC && staticExport()) : render(); }
 
 document.addEventListener('click', e => {
   const t = e.target;
@@ -377,9 +392,10 @@ document.addEventListener('click', e => {
   else if (t.id === 'rvbtn') toggleReview(!document.body.classList.contains('rv'));
   else if (t.dataset.t) { tab = t.dataset.t; review(); }
   else if (t.dataset.a !== undefined && t.closest('.row')) setDec(t.closest('.row').dataset.id, t.dataset.a);
-  else if (t.id === 'applybtn') applyNow();
+  else if (t.id === 'sendbtn') applyNow('send');
+  else if (t.id === 'delbtn') applyNow('delete');
+  else if (t.id === 'expbtn') { $('#dry').textContent = 'Saving…'; fetch('/api/export-deletes', {method:'POST'}).then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.id === 'cancelbtn') { t.textContent = 'Stopping…'; post('/api/cancel', {}); }
-  else if (t.dataset.reveal) post('/api/reveal-backup', {});
   else if (t.dataset.settings) post('/api/open-settings', {pane: t.dataset.settings});
   else if (t.id === 'drybtn') { $('#dry').textContent = 'Working…'; fetch('/api/dry-run').then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.dataset.edit || t.id === 'nm') editForm();
@@ -572,6 +588,7 @@ if (document.body.hasAttribute('data-runner')) {
   $('#card').innerHTML = '<div class="done"><h1>Reading your contacts…</h1>This takes a few seconds the first time.</div>'; $('footer').style.display = 'none';
   Promise.all([fetch('/api/cards').then(okJson), fetch('/api/decisions').then(okJson)]).then(([d, x]) => {
     DATA = d; DEFAULT = d.message || 'Happy holidays!'; cards = d.cards; cards.forEach(c => byId[c.id] = c); dec = x; render();
+    if (APP && cards.length && cards.every(c => dec[c.id])) toggleReview(true);   // everything decided already: open the recap
   }).catch(e => { $('#card').innerHTML = `<div class="done"><h1>Something went wrong</h1>${esc(e)}<br><br>Quit Contacts Triage and open it again.</div>`; });
 }
 else { $('#home').style.display = 'inline'; landing(); }

@@ -63,10 +63,12 @@ const ok = (name) => console.log("ok  ", name);
     await pg.keyboard.press("r");
     await pg.click('[data-t="delete"]');
     assert.equal(await pg.locator("#rows .row").count(), 2);
-    assert.ok(await pg.isVisible("#applybtn"), "Apply shows in the app");
-    await pg.click("#applybtn");
+    assert.equal(await pg.textContent("#delbtn"), "Delete contacts (2)", "recap shows the delete button with the count");
+    assert.ok(await pg.isDisabled("#sendbtn"), "nothing to send yet");
+    await pg.click("#expbtn"); await pg.waitForFunction(() => /contacts-to-delete\.csv/.test(document.querySelector("#dry").textContent));
+    await pg.click("#delbtn");
     await pg.waitForSelector("#cancelbtn", { state: "visible" });
-    assert.match(await pg.textContent("#dry"), /Working 1 of 2/, "progress shows while applying");
+    assert.match(await pg.textContent("#dry"), /Working 1 of 2/, "progress shows while deleting");
     await pg.click("#cancelbtn");
     await pg.waitForFunction(() => /Stopped/.test(document.querySelector("#dry").textContent), null, { timeout: 5000 });
     assert.ok(!(await pg.isVisible("#cancelbtn")), "stop button hides when done");
@@ -76,6 +78,15 @@ const ok = (name) => console.log("ok  ", name);
     await done(); ok("dark mode, keys, undo, review, apply progress and stop, labels");
   }
 }
+{ const { pg, errors, done } = await page("small");   // deciding the last contact opens the recap by itself
+  await pg.waitForSelector("#nm");
+  for (const k of ["k", "d", "Enter"]) { await pg.keyboard.press(k); await pg.waitForTimeout(250); }
+  await pg.waitForFunction(() => document.body.classList.contains("rv"), null, { timeout: 3000 });
+  assert.equal(await pg.textContent("#recaph"), "Every contact has a decision");
+  assert.equal(await pg.textContent("#sendbtn"), "Send messages (1)");
+  assert.equal(await pg.textContent("#delbtn"), "Delete contacts (1)");
+  assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/recap.png` });
+  await done(); ok("recap opens when every contact has a decision"); }
 { const { pg, errors, done } = await page("nohistory");
   await pg.waitForSelector("#nm");
   assert.match(await pg.textContent(".banner"), /Message history is off/);

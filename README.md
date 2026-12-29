@@ -9,8 +9,8 @@ Claude Opus, assisting Nathan:
 >
 > 1. Open the DMG and drag Contacts Triage to Applications, then open it and allow Contacts.
 > 2. Optional: to see message history, turn on Contacts Triage under System Settings › Privacy & Security › Full Disk Access, then reopen it. Without it, the cards still work; they just can't show when you last talked.
-> 3. Swipe through the cards (keys below). Swiping only records decisions.
-> 4. Press R to review, then Apply. A dialog with the exact counts asks first. Before deleting anything, every contact is saved to `~/Documents/Contacts Triage Backups/<date>/` as `All Contacts.vcf` (double-click to restore, photos included) and `All Contacts.csv`. Tick the box to also save each person's message history as a text file.
+> 3. Swipe through the cards (keys below). Every decision is written as you go to `~/Documents/Contacts Triage/decisions.csv`, one row per contact (name, next step: text, keep or delete, the message, when, and what happened). The app reads it back when it opens, so you can stop and pick up later.
+> 4. When every contact has a decision, a recap opens with three buttons: **Send messages**, **Delete contacts** and **Export contacts to delete**. Each asks first, shows progress and can be stopped. Before deleting, the contacts go to `~/Documents/Contacts Triage/contacts-to-delete.csv` with all their details, so you can add them back (Contacts › File › Import). Those two files are the only things the app writes.
 >
 > Texts go out through Messages: iMessage first, SMS if that fails. WhatsApp is never sent automatically; each card has an "open in WhatsApp" link. Settings (⌘,) holds the default text, where `{first name}` becomes each person's first name.
 >
@@ -23,6 +23,7 @@ Claude Opus, assisting Nathan:
 > | K | keep, no text |
 > | D | queue for deletion |
 > | I | type a message for this person (Esc to leave) |
+> | ⌘, | Settings: the default text (`{first name}` works) |
 > | C | edit the contact |
 > | Z or ⌘Z | undo |
 > | ⌘F | find a contact |
@@ -46,13 +47,13 @@ Claude Opus, assisting Nathan:
 >
 > ## Tests
 >
-> - `python3 -m unittest discover -s tests -v`: the Python version against a fake Contacts and Messages library. If `mac/build/` has the app, also its `--scan` and `--self-test` (adds, edits and deletes one throwaway contact named "Zz Self-Test", runs Apply with simulated sending, and checks the backup).
-> - `PLAYWRIGHT_FROM=<folder with playwright> node tests/ui/ui_test.mjs`: the page in headless WebKit against `tests/ui/mock_app.py` (light and dark, keys, Find, undo, Apply progress and Stop, empty and error states, 20,000 contacts, 200% zoom).
+> - `python3 -m unittest discover -s tests -v`: the Python version against a fake Contacts and Messages library. If `mac/build/` has the app, also its `--scan` and `--self-test` (adds, edits and deletes one throwaway contact named "Zz Self-Test", sends with simulated sending, and checks both CSV files).
+> - `PLAYWRIGHT_FROM=<folder with playwright> node tests/ui/ui_test.mjs`: the page in headless WebKit against `tests/ui/mock_app.py` (light and dark, keys, Find, undo, the recap, progress and Stop, empty and error states, 20,000 contacts, 200% zoom).
 > - The "Intel check" workflow runs a shipped DMG on an Intel Mac.
 >
 > ## Privacy
 >
-> Everything stays on your Mac. The app makes no network requests; it reads your Contacts, and with Full Disk Access your Messages, WhatsApp and call history, read-only. The only changes are the edits, texts and deletions you confirm.
+> Everything stays on your Mac. The app makes no network requests; it reads your Contacts, and with Full Disk Access your Messages, WhatsApp and call history, read-only. The only changes are the edits, texts and deletions you confirm, and the two CSV files above.
 >
 > ## How "live" is decided
 >

@@ -7,7 +7,7 @@ from pathlib import Path
 
 PORT, MODE = int(sys.argv[1]), sys.argv[2]
 HTML = (Path(__file__).resolve().parents[2] / 'index.html').read_text().replace('<body>', '<body data-runner data-app>', 1)
-N = {'normal': 30, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
+N = {'normal': 30, 'small': 3, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
 CLS = ['live', 'warm', 'stale', 'dead']
 now = time.time()
 cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name='Person', last_name='%05d' % i, job='', company=False,
@@ -47,12 +47,15 @@ class H(BaseHTTPRequestHandler):
             return self.out({'undone': k, 'decisions': dec})
         if p == '/api/cancel': prog['cancel'] = True; return self.out({'ok': True})
         if p == '/api/open-settings': return self.out({'ok': True})
+        if p == '/api/export-deletes': return self.out('Saved %d contacts to delete in ~/Documents/Contacts Triage/contacts-to-delete.csv.' % sum(d['action'] == 'delete' for d in dec.values()), 'text/plain')
         if p == '/api/apply':
-            todo = [k for k, d in dec.items() if d['action'] in ('message', 'delete')]
+            want = 'delete' if b.get('what') == 'delete' else 'message'
+            todo = [k for k, d in dec.items() if d['action'] == want and not d.get('done')]
             prog.update(running=True, cancel=False); log = ''
             for i, k in enumerate(todo):
                 if prog['cancel']: log += 'Stopped. %d not done yet; press Apply again to finish them.\n' % (len(todo) - i); break
                 prog['text'] = log + 'Working %d of %d…' % (i + 1, len(todo)); time.sleep(1.0); log += 'ok   %s\n' % dec[k]['name']
+                dec[k]['done'] = ('sent ' if want == 'message' else 'deleted ') + time.strftime('%F %T')
             prog['running'] = False
             return self.out(log + 'Done.', 'text/plain')
         self.out({'error': 'not found'}, code=404)

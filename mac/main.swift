@@ -130,12 +130,6 @@ func label(_ l: String?) -> String { l.map { CNLabeledValue<NSString>.localizedS
 var historyAvailable = true
 var MESSAGES_DB = ProcessInfo.processInfo.environment["TRIAGE_MESSAGES_DB"] ?? HOME + "/Library/Messages/chat.db"
 var WHATSAPP_DB = ProcessInfo.processInfo.environment["TRIAGE_WHATSAPP_DB"] ?? HOME + "/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"
-/// Whether this Mac lets the app read Messages (Full Disk Access). A missing database counts as readable.
-func canReadMessages() -> Bool {
-    guard fm.fileExists(atPath: MESSAGES_DB) else { return true }
-    return (try? DB(MESSAGES_DB).rows("select 1 from message limit 1")) != nil
-}
-
 func scan() throws -> [J] {
     var people: [J] = []
     let req = CNContactFetchRequest(keysToFetch: fetchKeys)
@@ -304,23 +298,92 @@ func scan() throws -> [J] {
     return cards
 }
 
-// MARK: - decisions, plan and apply (same files and rules as triage.py)
+// MARK: - the app's two plain-text files: the decisions (written live, read back to resume) and the contacts to delete
 
 let lock = NSLock()
-func loadDec() -> J { readJSON(path("decisions.json")) ?? [:] }
-func saveDec(_ d: J) { writeAtomic((try? JSONSerialization.data(withJSONObject: d, options: [.prettyPrinted])) ?? Data(), path("decisions.json")) }
-func loadCards() -> J { readJSON(path("cards.json")) ?? ["cards": []] }
+let FILES = ProcessInfo.processInfo.environment["TRIAGE_FILES"] ?? HOME + "/Documents/Contacts Triage"
+let DECISIONS_CSV = FILES + "/decisions.csv"
+let DELETES_CSV = FILES + "/contacts-to-delete.csv"
+let stampFmt: DateFormatter = { let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; f.locale = Locale(identifier: "en_US_POSIX"); return f }()
+func now() -> String { stampFmt.string(from: Date()) }
 
-struct Plan { var sends: [(J, String)] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0
-    var phrase: String { "SEND \(sends.count) DELETE \(deletes.count)" } }
+var cardsCache: J?
+func loadCards() -> J { if let c = cardsCache { return c }; let c = readJSON(path("cards.json")) ?? ["cards": []]; cardsCache = c; return c }
+func saveCards(_ d: J) { cardsCache = d; writeAtomic(json(d), path("cards.json")) }
+func cardIndex() -> [String: J] { Dictionary(((loadCards()["cards"] as? [J]) ?? []).map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a }) }
+
+func csvField(_ s: String) -> String {
+    s.contains(where: { ",\"\n\r".contains($0) }) ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
+}
+/// Reads a CSV (quoted fields may hold commas, quotes and line breaks) into rows keyed by the header.
+func readCSV(_ p: String) -> [[String: String]] {
+    guard var t = try? String(contentsOfFile: p, encoding: .utf8) else { return [] }
+    if t.hasPrefix("\u{FEFF}") { t.removeFirst() }
+    var rows: [[String]] = [], row: [String] = [], field = "", quoted = false
+    var it = Array(t.unicodeScalars).makeIterator(); var pending: Unicode.Scalar? = nil
+    func next() -> Unicode.Scalar? { if let p = pending { pending = nil; return p }; return it.next() }
+    while let ch = next() {
+        if quoted {
+            if ch == "\"" { if let n = next() { if n == "\"" { field.unicodeScalars.append(n) } else { quoted = false; pending = n } } else { quoted = false } }
+            else { field.unicodeScalars.append(ch) }
+        } else if ch == "\"" { quoted = true }
+        else if ch == "," { row.append(field); field = "" }
+        else if ch == "\r" { continue }
+        else if ch == "\n" { row.append(field); rows.append(row); row = []; field = "" }
+        else { field.unicodeScalars.append(ch) }
+    }
+    if !field.isEmpty || !row.isEmpty { row.append(field); rows.append(row) }
+    guard let head = rows.first else { return [] }
+    return rows.dropFirst().filter { $0.contains { !$0.isEmpty } }.map { r in
+        Dictionary(head.enumerated().map { ($1, $0 < r.count ? r[$0] : "") }, uniquingKeysWith: { a, _ in a })
+    }
+}
+func writeCSV(_ p: String, _ head: [String], _ rows: [[String]]) throws {
+    try fm.createDirectory(atPath: (p as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+    let t = "\u{FEFF}" + ([head] + rows).map { $0.map(csvField).joined(separator: ",") }.joined(separator: "\r\n") + "\r\n"   // BOM: Excel reads accents
+    try Data(t.utf8).write(to: URL(fileURLWithPath: p), options: .atomic)
+}
+
+/// decisions.csv: one row per decided contact. "Next step" is text, keep or delete; "Done" says what happened
+/// (sent, deleted, or why it failed). The page works with the same data as: contact ID -> action, name, message, ts, done.
+let DEC_HEAD = ["Name", "Next step", "Message", "Phone", "Email", "Decided", "Done", "Contact ID"]
+func loadDec() -> J {
+    var d = J()
+    for r in readCSV(DECISIONS_CSV) {
+        guard let id = r["Contact ID"], !id.isEmpty, let step = r["Next step"]?.lowercased(), ["text", "keep", "delete"].contains(step) else { continue }
+        let ts = stampFmt.date(from: r["Decided"] ?? "")?.timeIntervalSince1970 ?? 0
+        d[id] = ["action": step == "text" ? "message" : step, "name": r["Name"] ?? "", "message": r["Message"] ?? "", "ts": ts, "done": r["Done"] ?? ""]
+    }
+    return d
+}
+func saveDec(_ d: J) {
+    let cards = cardIndex()
+    let rows = d.compactMap { id, v -> (Double, [String])? in
+        guard let e = v as? J else { return nil }
+        let c = cards[id], a = e["action"] as? String ?? "keep", ts = num(e["ts"]) ?? 0
+        let phone = ((c?["phones"] as? [J])?.first?["number"] as? String) ?? "", email = (c?["emails"] as? [String])?.first ?? ""
+        return (ts, [e["name"] as? String ?? c?["name"] as? String ?? "", a == "message" ? "text" : a, a == "message" ? e["message"] as? String ?? "" : "",
+                     phone, email, ts > 0 ? stampFmt.string(from: Date(timeIntervalSince1970: ts)) : "", e["done"] as? String ?? "", id])
+    }.sorted { $0.0 < $1.0 }.map(\.1)
+    do { try writeCSV(DECISIONS_CSV, DEC_HEAD, rows) } catch { NSLog("decisions.csv not saved: \(error)") }
+}
+/// Records what happened to one decision; a deleted contact also leaves the cards.
+func markDone(_ id: String, _ text: String, deleted: Bool = false) {
+    lock.lock(); defer { lock.unlock() }
+    var d = loadDec(); if var e = d[id] as? J { e["done"] = text; d[id] = e }
+    saveDec(d)
+    if deleted { var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { $0["id"] as? String != id }; saveCards(data) }
+}
+func isDone(_ e: J) -> Bool { let t = e["done"] as? String ?? ""; return t.hasPrefix("sent") || t.hasPrefix("deleted") }
+
+struct Plan { var sends: [(J, String)] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0 }
 
 func makePlan() -> Plan {
-    let cards = Dictionary(((loadCards()["cards"] as? [J]) ?? []).map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
-    let dec = loadDec()
+    let cards = cardIndex(), dec = loadDec()
     var p = Plan(); p.total = cards.count; p.decided = dec.count
     var seen = Set<String>()
     let items = dec.compactMap { k, v -> (String, J)? in (v as? J).map { (k, $0) } }.sorted { (num($0.1["ts"]) ?? 0) < (num($1.1["ts"]) ?? 0) }
-    for (cid, d) in items {
+    for (cid, d) in items where !isDone(d) {
         guard let c = cards[cid] else { continue }
         let a = d["action"] as? String
         if a == "delete" { p.deletes.append(c) }
@@ -334,14 +397,14 @@ func makePlan() -> Plan {
 func pad(_ s: String, _ n: Int) -> String { s.count >= n ? prefix(s, n) : s + String(repeating: " ", count: n - s.count) }
 
 func planText(_ p: Plan) -> String {
-    var o = "PLAN  \(p.total) contacts: \(p.decided) decided, \(p.total - p.decided) not reviewed (left alone)\n\nSEND \(p.sends.count) messages\n"
+    var o = "\(p.total) contacts: \(p.decided) decided, \(p.total - p.decided) not reviewed (left alone)\n\nSEND \(p.sends.count) messages\n"
     for (c, m) in p.sends { let to = c["to"] as! J; o += "  \(pad(c["name"] as! String, 30)) \(pad(to["handle"] as! String, 26)) \(pad(to["service"] as! String, 9)) \"\(m)\"\n" }
     o += "\nDELETE \(p.deletes.count) contacts\n"
     for c in p.deletes {
         let ph = (c["phones"] as! [J]).map { $0["number"] as! String }
         o += "  \(pad(c["name"] as! String, 30)) \((ph.isEmpty ? c["emails"] as! [String] : ph).joined(separator: ", "))\n"
     }
-    o += "\nKEEP silently: \(p.keeps.count)\n"
+    o += "\nKEEP: \(p.keeps.count)\n"
     return o
 }
 
@@ -377,136 +440,46 @@ func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, 
     return (false, err?[NSAppleScript.errorMessage] as? String ?? "failed", n)
 }
 
-let BACKUP_ROOT = ENV["TRIAGE_BACKUP_DIR"] ?? HOME + "/Documents/Contacts Triage Backups"
-var lastBackup: String?
-
-func csvField(_ s: String) -> String {
-    s.contains(where: { ",\"\n\r".contains($0) }) ? "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : s
-}
-
-/// Backs up EVERY contact, in plain text, to a new dated folder (Documents › Contacts Triage Backups by default):
-/// "All Contacts.vcf" (vCard, double-click to restore into Contacts, photos included), "All Contacts.csv" (opens in
-/// Numbers or Excel) and a README. Returns the folder. Contact notes can't be read by apps without Apple's approval.
-func backupAll(withMessages: Bool = false) throws -> String {
-    let keys: [CNKeyDescriptor] = [CNContactVCardSerialization.descriptorForRequiredKeys(), CNContactImageDataKey as CNKeyDescriptor]
-    var all: [CNContact] = []
+/// contacts-to-delete.csv: every contact marked delete, with all its details, so it can be added back
+/// (Contacts › File › Import). Rows of contacts already deleted are kept, with when. Returns the file and the count.
+let DEL_HEAD = ["Status", "First", "Middle", "Last", "Nickname", "Organization", "Job Title", "Phones", "Emails", "Addresses", "Birthday", "Websites", "Related People", "Contact ID"]
+func exportDeletes() throws -> (String, Int) {
+    let dec = loadDec()
+    var rows = [String: [String]]()
+    for r in readCSV(DELETES_CSV) where (r["Status"] ?? "").hasPrefix("deleted") {
+        if let id = r["Contact ID"] { rows[id] = DEL_HEAD.map { r[$0] ?? "" } }
+    }
+    let ids = dec.compactMap { id, v -> String? in (v as? J)?["action"] as? String == "delete" ? id : nil }
+    let keys: [CNKeyDescriptor] = [CNContactVCardSerialization.descriptorForRequiredKeys()]
     let req = CNContactFetchRequest(keysToFetch: keys); req.unifyResults = false
-    try store.enumerateContacts(with: req) { c, _ in all.append(c) }
-    var vcf = Data()
-    var csv = "First,Middle,Last,Nickname,Organization,Job Title,Phones,Emails,Addresses,Birthday,Websites,Related People,Identifier\r\n"
-    func has(_ c: CNContact, _ k: String) -> Bool { c.isKeyAvailable(k) }
+    req.predicate = CNContact.predicateForContacts(withIdentifiers: ids)
     func lbl(_ l: String?) -> String { l.map { CNLabeledValue<NSString>.localizedString(forLabel: $0) } ?? "" }
     func item(_ l: String?, _ v: String) -> String { let t = lbl(l); return t.isEmpty ? v : "\(t): \(v)" }
-    for c in all {
-        // Apple's vCard export leaves photos out, so add each contact's photo back as a PHOTO line.
-        var card = String(decoding: try CNContactVCardSerialization.data(with: [c]), as: UTF8.self)
-        if let img = c.imageData, let r = card.range(of: "END:VCARD", options: .backwards) {
-            let b64 = img.base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
-                .replacingOccurrences(of: "\r\n", with: "\r\n ")
-            card.replaceSubrange(r, with: "PHOTO;ENCODING=b;TYPE=JPEG:" + b64 + "\r\nEND:VCARD")
-        }
-        vcf.append(Data(card.utf8))
-        let phones = has(c, CNContactPhoneNumbersKey) ? c.phoneNumbers.map { item($0.label, $0.value.stringValue) } : []
-        let emails = has(c, CNContactEmailAddressesKey) ? c.emailAddresses.map { item($0.label, $0.value as String) } : []
-        let addrs = has(c, CNContactPostalAddressesKey) ? c.postalAddresses.map {
-            item($0.label, CNPostalAddressFormatter.string(from: $0.value, style: .mailingAddress).replacingOccurrences(of: "\n", with: ", ")) } : []
-        let urls = has(c, CNContactUrlAddressesKey) ? c.urlAddresses.map { item($0.label, $0.value as String) } : []
-        let rel = has(c, CNContactRelationsKey) ? c.contactRelations.map { item($0.label, $0.value.name) } : []
+    try store.enumerateContacts(with: req) { c, _ in
+        func has(_ k: String) -> Bool { c.isKeyAvailable(k) }
         var bday = ""
-        if has(c, CNContactBirthdayKey), let b = c.birthday, let m = b.month, let d = b.day {
+        if has(CNContactBirthdayKey), let b = c.birthday, let m = b.month, let d = b.day {
             bday = b.year.map { String(format: "%04d-%02d-%02d", $0, m, d) } ?? String(format: "--%02d-%02d", m, d)
         }
-        let row = [c.givenName, has(c, CNContactMiddleNameKey) ? c.middleName : "", c.familyName, has(c, CNContactNicknameKey) ? c.nickname : "",
-                   c.organizationName, has(c, CNContactJobTitleKey) ? c.jobTitle : "", phones.joined(separator: "; "), emails.joined(separator: "; "),
-                   addrs.joined(separator: "; "), bday, urls.joined(separator: "; "), rel.joined(separator: "; "), c.identifier]
-        csv += row.map(csvField).joined(separator: ",") + "\r\n"
+        let done = (dec[c.identifier] as? J)?["done"] as? String ?? ""
+        rows[c.identifier] = [done.hasPrefix("deleted") ? done : "to delete", c.givenName, has(CNContactMiddleNameKey) ? c.middleName : "", c.familyName,
+            has(CNContactNicknameKey) ? c.nickname : "", c.organizationName, has(CNContactJobTitleKey) ? c.jobTitle : "",
+            c.phoneNumbers.map { item($0.label, $0.value.stringValue) }.joined(separator: "; "),
+            c.emailAddresses.map { item($0.label, $0.value as String) }.joined(separator: "; "),
+            (has(CNContactPostalAddressesKey) ? c.postalAddresses : []).map { item($0.label, CNPostalAddressFormatter.string(from: $0.value, style: .mailingAddress).replacingOccurrences(of: "\n", with: ", ")) }.joined(separator: "; "),
+            bday, (has(CNContactUrlAddressesKey) ? c.urlAddresses : []).map { item($0.label, $0.value as String) }.joined(separator: "; "),
+            (has(CNContactRelationsKey) ? c.contactRelations : []).map { item($0.label, $0.value.name) }.joined(separator: "; "), c.identifier]
     }
-    guard !vcf.isEmpty || all.isEmpty else { throw NoAccess(message: "empty backup") }
-    let stamp = { () -> String in let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"; return f.string(from: Date()) }()
-    let dir = BACKUP_ROOT + "/" + stamp
-    try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    try vcf.write(to: URL(fileURLWithPath: dir + "/All Contacts.vcf"))
-    try Data(("\u{FEFF}" + csv).utf8).write(to: URL(fileURLWithPath: dir + "/All Contacts.csv"))   // BOM so Excel reads accents
-    try Data("""
-        Backup of all \(all.count) contacts on this Mac, made by Contacts Triage on \(stamp).
-
-        All Contacts.vcf   every contact as a vCard, photos included. To restore, double-click it (or drag it onto the
-                           Contacts app). Contacts may ask whether to import duplicates.
-        All Contacts.csv   the same contacts as a spreadsheet you can read in Numbers, Excel or any text editor.
-
-        Contact notes aren't included: macOS doesn't let apps read them without Apple's approval.
-
-        """.utf8).write(to: URL(fileURLWithPath: dir + "/README.txt"))
-    if withMessages { try exportMessages(all, to: dir + "/Messages") }
-    lastBackup = dir
-    return dir
+    let pending = rows.values.filter { $0[0] == "to delete" }.count
+    try writeCSV(DELETES_CSV, DEL_HEAD, rows.values.sorted { ($0[3] + $0[1]).lowercased() < ($1[3] + $1[1]).lowercased() })
+    return (DELETES_CSV, pending)
 }
-
-/// One plain-text file per person with their whole one-to-one iMessage/SMS and WhatsApp history, oldest first.
-/// Group chats are left out. Reads the databases read-only; needs Full Disk Access.
-func exportMessages(_ contacts: [CNContact], to dir: String) throws {
-    var byPhone = [String: [Int]](), byEmail = [String: [Int]]()
-    for (i, c) in contacts.enumerated() {
-        if c.isKeyAvailable(CNContactPhoneNumbersKey) { for p in c.phoneNumbers { let n = nphone(p.value.stringValue); if !n.isEmpty { byPhone[n, default: []].append(i) } } }
-        if c.isKeyAvailable(CNContactEmailAddressesKey) { for e in c.emailAddresses { byEmail[(e.value as String).lowercased(), default: []].append(i) } }
-    }
-    func owners(_ h: String) -> [Int] { h.contains("@") ? byEmail[h.lowercased()] ?? [] : byPhone[nphone(h)] ?? [] }
-    var lines = [Int: [(Double, String)]]()   // contact index -> (time, line)
-    let tf = DateFormatter(); tf.dateFormat = "yyyy-MM-dd HH:mm"
-    func add(_ i: Int, _ ts: Double, _ chan: String, _ me: Bool, _ t: String) {
-        lines[i, default: []].append((ts, "\(tf.string(from: Date(timeIntervalSince1970: ts)))  \(chan)  \(me ? "Me" : "Them"): \(t)"))
-    }
-    if fm.fileExists(atPath: MESSAGES_DB) {
-        let im = try DB(MESSAGES_DB)
-        var chats = [Int64: String]()
-        for r in try im.rows("select ROWID, chat_identifier from chat where style = 45") { chats[r["ROWID"] as! Int64] = str(r["chat_identifier"]) ?? "" }
-        try im.each("""
-            select m.date, m.is_from_me, m.text, m.attributedBody, m.service, m.associated_message_type amt, m.cache_has_attachments att, j.chat_id
-            from message m join chat_message_join j on j.message_id = m.ROWID where m.item_type = 0
-            """) { r in
-            guard let cid = r["chat_id"] as? Int64, let h = chats[cid], let date = num(r["date"]), (num(r["amt"]) ?? 0) == 0 else { return }
-            var t = clean(body(str(r["text"]), r["attributedBody"] as? Data)); if t.isEmpty && (num(r["att"]) ?? 0) != 0 { t = "[attachment]" }
-            if t.isEmpty { return }
-            let ts = (date > 1e12 ? date / 1e9 : date) + APPLE
-            for i in owners(h) { add(i, ts, str(r["service"]) ?? "iMessage", (num(r["is_from_me"]) ?? 0) != 0, t) }
-        }
-    }
-    if let wa = try? DB(WHATSAPP_DB) {
-        var sess = [Int64: String]()
-        for r in (try? wa.rows("select Z_PK, ZCONTACTJID from ZWACHATSESSION where ZSESSIONTYPE = 0")) ?? [] { sess[r["Z_PK"] as! Int64] = str(r["ZCONTACTJID"]) ?? "" }
-        try? wa.each("select ZCHATSESSION, ZTEXT, ZISFROMME, ZMESSAGEDATE from ZWAMESSAGE where ZMESSAGEDATE is not null and ZTEXT is not null") { r in
-            guard let sid = r["ZCHATSESSION"] as? Int64, let jid = sess[sid], jid.hasSuffix("@s.whatsapp.net"), let d = num(r["ZMESSAGEDATE"]) else { return }
-            let t = clean(str(r["ZTEXT"])); if t.isEmpty { return }
-            for i in owners(String(jid.split(separator: "@")[0])) { add(i, d + APPLE, "WhatsApp", (num(r["ZISFROMME"]) ?? 0) != 0, t) }
-        }
-    }
-    try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    var used = Set<String>()
-    for (i, ls) in lines {
-        let c = contacts[i]
-        var name = [c.givenName, c.familyName].filter { !$0.isEmpty }.joined(separator: " ")
-        if name.isEmpty { name = c.organizationName.isEmpty ? "No name" : c.organizationName }
-        var file = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        if used.contains(file) { file += " (\(c.identifier.prefix(8)))" }
-        used.insert(file)
-        let head = "\(name)\n" + (c.isKeyAvailable(CNContactPhoneNumbersKey) ? c.phoneNumbers.map { $0.value.stringValue } : []).joined(separator: ", ") + "\n\n"
-        try Data((head + ls.sorted { $0.0 < $1.0 }.map(\.1).joined(separator: "\n") + "\n").utf8).write(to: URL(fileURLWithPath: dir + "/" + file + ".txt"))
-    }
+func markDeletedInExport(_ id: String, _ when: String) {
+    var rows = readCSV(DELETES_CSV)
+    for i in rows.indices where rows[i]["Contact ID"] == id { rows[i]["Status"] = "deleted " + when }
+    try? writeCSV(DELETES_CSV, DEL_HEAD, rows.map { r in DEL_HEAD.map { r[$0] ?? "" } })
 }
-
-/// The "also save message history" checkbox shown under a backup dialog. Off until the user turns it on once.
-func historyCheckbox() -> NSButton {
-    let b = NSButton(checkboxWithTitle: "Also save message history (one text file per person)", target: nil, action: nil)
-    let ok = canReadMessages()
-    b.state = ok && UserDefaults.standard.bool(forKey: "backupMessages") ? .on : .off
-    b.isEnabled = ok
-    if !ok { b.title += " · needs Full Disk Access" }
-    b.toolTip = "Your full iMessage, SMS and WhatsApp conversations, in plain text in the backup folder. If Documents syncs to iCloud, they go there too."
-    b.sizeToFit(); return b
-}
-func rememberCheckbox(_ b: NSButton) -> Bool { let on = b.state == .on; if b.isEnabled { UserDefaults.standard.set(on, forKey: "backupMessages") }; return on }
-
-func revealBackup() { if let b = lastBackup { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: b + "/All Contacts.vcf")]) } }
+func revealFile(_ p: String) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
 
 func deleteContact(_ id: String) -> (Bool, String) {
     if ENV["TRIAGE_FAKE_DELETE"] != nil { return (true, "(simulated)") }
@@ -517,92 +490,82 @@ func deleteContact(_ id: String) -> (Bool, String) {
     } catch { return (false, error.localizedDescription) }
 }
 
-/// Called right after each text or deletion succeeds, so a stop, crash or second Apply never repeats it:
-/// a sent text becomes a plain keep (remembering what was sent), a deleted contact leaves the cards and the decisions.
-func settle(_ id: String, sent: Bool) {
-    lock.lock(); defer { lock.unlock() }
-    var d = loadDec()
-    if sent { if var e = d[id] as? J { e["action"] = "keep"; e["sent"] = e["message"]; e.removeValue(forKey: "message"); d[id] = e } }
-    else {
-        d.removeValue(forKey: id)
-        var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { $0["id"] as? String != id }; writeAtomic(json(data), path("cards.json"))
-    }
-    saveDec(d)
-}
-
 let progressLock = NSLock()
 var applying = false, cancelApply = false, progressText = ""
 func setProgress(_ t: String) { progressLock.lock(); progressText = t; progressLock.unlock() }
 
-/// Runs off the main thread. Asks once in a native dialog, with the exact counts, before anything is sent or deleted.
-/// Works through the plan one item at a time, so "Stop" (cancelApply) takes effect after the current item.
-func applyPlan(window: NSWindow?) -> String {
+/// Sends the queued texts (what = "send") or deletes the contacts marked delete (what = "delete"). Runs off the main thread.
+/// Asks once in a native dialog with the exact count; works one item at a time so "Stop" takes effect after the current one.
+func applyPlan(_ what: String) -> String {
     progressLock.lock()
-    if applying { progressLock.unlock(); return "Already applying. Wait for it to finish." }
+    if applying { progressLock.unlock(); return "Already working. Wait for it to finish." }
     applying = true; cancelApply = false; progressText = ""
     progressLock.unlock()
     defer { progressLock.lock(); applying = false; progressLock.unlock() }
-    let p = makePlan()
-    var o = planText(p)
-    if p.sends.isEmpty && p.deletes.isEmpty { return o + "\nNothing to send or delete." }
-    var withMessages = ENV["TRIAGE_BACKUP_MESSAGES"] != nil
+    let p = makePlan(), sending = what == "send"
+    let n = sending ? p.sends.count : p.deletes.count
+    var o = ""
+    if n == 0 { return sending ? "No texts left to send." : "No contacts left to delete." }
     var go = ENV["TRIAGE_AUTO_CONFIRM"] != nil && ENV["TRIAGE_FAKE_SEND"] != nil   // tests only: never with real sending
     if !go { DispatchQueue.main.sync {
-        let a = NSAlert()
-        a.messageText = "Send \(p.sends.count) text\(p.sends.count == 1 ? "" : "s") and delete \(p.deletes.count) contact\(p.deletes.count == 1 ? "" : "s")?"
-        a.informativeText = (p.deletes.isEmpty ? "" : "First, every contact is backed up as plain text (a vCard file and a CSV spreadsheet) to \((BACKUP_ROOT as NSString).abbreviatingWithTildeInPath). To restore, double-click the vCard file.\n\n")
-            + "Texts go out through Messages. This can't be undone."
-        a.addButton(withTitle: "Cancel"); a.addButton(withTitle: p.deletes.isEmpty ? "Send" : p.sends.isEmpty ? "Delete" : "Send and Delete")
-        let box = historyCheckbox(); if !p.deletes.isEmpty { a.accessoryView = box }
-        a.alertStyle = .warning
+        let a = NSAlert(); a.alertStyle = .warning
+        if sending {
+            a.messageText = "Send \(n) text\(n == 1 ? "" : "s")?"
+            a.informativeText = "They go out through Messages, as iMessage or SMS. This can't be undone."
+            a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Send")
+        } else {
+            a.messageText = "Delete \(n) contact\(n == 1 ? "" : "s")?"
+            a.informativeText = "First they're saved, with all their details, to \((DELETES_CSV as NSString).abbreviatingWithTildeInPath), so you can add them back (Contacts › File › Import). This can't be undone."
+            a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Delete")
+        }
         go = a.runModal() == .alertSecondButtonReturn
-        if go && !p.deletes.isEmpty { withMessages = rememberCheckbox(box) }
     } }
-    if !go { return o + "\nCancelled: nothing was sent or deleted." }
-    if !p.deletes.isEmpty {
-        do { o += "\nBackup of every contact: \(try backupAll(withMessages: withMessages))/All Contacts.vcf and All Contacts.csv\(withMessages ? ", message history in Messages/" : "") (double-click the .vcf to restore)\n" }
-        catch { return o + "\nBackup failed, nothing changed: \(error.localizedDescription)" }
+    if !go { return "Cancelled: nothing was \(sending ? "sent" : "deleted")." }
+    if !sending {
+        do { let (f, c) = try exportDeletes(); o += "Saved \(c) contacts to \(f) first.\n" }
+        catch { return "Couldn't save the contacts to delete, so nothing was deleted: \(error.localizedDescription)" }
     }
-    func record(_ step: String, _ c: J, _ ok: Bool, _ detail: String) {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let line = json(["t": f.string(from: Date()), "step": step, "id": c["id"]!, "name": c["name"]!, "ok": ok, "detail": detail])
-        if let h = FileHandle(forWritingAtPath: path("applied.jsonl")) { h.seekToEndOfFile(); h.write(line + Data("\n".utf8)); h.closeFile() }
-        else { writeAtomic(line + Data("\n".utf8), path("applied.jsonl")) }
-        o += (ok ? "ok   " : "FAIL ") + step + " " + (c["name"] as! String) + " " + detail + "\n"
+    func record(_ c: J, _ ok: Bool, _ doneText: String, _ detail: String, deleted: Bool = false) {
+        markDone(c["id"] as! String, doneText, deleted: deleted)
+        o += (ok ? "ok   " : "FAIL ") + (c["name"] as! String) + " " + detail + "\n"
     }
     func stopped() -> Bool { progressLock.lock(); defer { progressLock.unlock() }; return cancelApply }
-    var deleted = Set<String>(), sent = Set<String>(), notDone = 0, blocked = false
-    for (i, (c, m)) in p.sends.enumerated() {
-        if stopped() || blocked { notDone += 1; continue }
-        setProgress(o + "\nSending \(i + 1) of \(p.sends.count)…")
-        let to = c["to"] as! J, h = to["handle"] as! String
-        var res = (false, "", 0), errs: [String] = []
-        for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) {
-            res = sendMessage(h, m, s); if res.0 || res.2 == NOT_ALLOWED { break }; errs.append(res.1)
+    var notDone = 0, blocked = false
+    if sending {
+        for (i, (c, m)) in p.sends.enumerated() {
+            if stopped() || blocked { notDone += 1; continue }
+            setProgress(o + "Sending \(i + 1) of \(n)…")
+            let to = c["to"] as! J, h = to["handle"] as! String
+            var res = (false, "", 0), errs: [String] = []
+            for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) {
+                res = sendMessage(h, m, s); if res.0 || res.2 == NOT_ALLOWED { break }; errs.append(res.1)
+            }
+            if res.2 == NOT_ALLOWED {
+                blocked = true; notDone += 1
+                o += "Contacts Triage isn't allowed to control Messages, so no texts were sent. Turn it on in System Settings › Privacy & Security › Automation, then press Send messages again.\n"
+                continue
+            }
+            if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
+                res.1 = "Messages has no iMessage or SMS account (sign in to iMessage, or turn on Text Message Forwarding on your iPhone)"
+            } else if !res.0 { res.1 = errs.joined(separator: "; ") }
+            record(c, res.0, res.0 ? "sent \(now()) \(res.1)" : "failed \(now()): \(res.1)", res.1)
+            if ENV["TRIAGE_FAKE_SEND"] == nil { Thread.sleep(forTimeInterval: 1.5) }
         }
-        if res.2 == NOT_ALLOWED {
-            blocked = true; notDone += 1
-            o += "\nContacts Triage isn't allowed to control Messages, so no texts were sent. Turn it on in System Settings › Privacy & Security › Automation, then press Apply again.\n"
-            continue
+    } else {
+        for (i, c) in p.deletes.enumerated() {
+            if stopped() { notDone += 1; continue }
+            setProgress(o + "Deleting \(i + 1) of \(n)…")
+            let r = deleteContact(c["id"] as! String), when = now()
+            record(c, r.0, r.0 ? "deleted \(when)" : "failed \(when): \(r.1)", r.1, deleted: r.0)
+            if r.0 { markDeletedInExport(c["id"] as! String, when) }
         }
-        if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
-            res.1 = "Messages has no iMessage or SMS account (sign in to iMessage, or turn on Text Message Forwarding on your iPhone)"
-        } else if !res.0 { res.1 = errs.joined(separator: "; ") }
-        record("send", c, res.0, res.1); if res.0 { sent.insert(c["id"] as! String); settle(c["id"] as! String, sent: true) }
-        if ENV["TRIAGE_FAKE_SEND"] == nil { Thread.sleep(forTimeInterval: 1.5) }
     }
-    for (i, c) in p.deletes.enumerated() {
-        if stopped() { notDone += 1; continue }
-        setProgress(o + "\nDeleting \(i + 1) of \(p.deletes.count)…")
-        let r = deleteContact(c["id"] as! String); record("delete", c, r.0, r.1); if r.0 { deleted.insert(c["id"] as! String); settle(c["id"] as! String, sent: false) }
-    }
-    if stopped() && notDone > 0 { o += "\nStopped. \(notDone) not done yet; press Apply again to finish them.\n" }
-
-    return o + "\n\(stopped() ? "Stopped" : "Done"). Log: \(path("applied.jsonl"))"
+    if stopped() && notDone > 0 { o += "\nStopped. \(notDone) not done yet; press the button again to finish them.\n" }
+    return o + "\n\(stopped() ? "Stopped" : "Done"). Every result is in \((DECISIONS_CSV as NSString).abbreviatingWithTildeInPath)."
 }
 
 /// Saves the changed fields. Tries the exact stored record first, then the linked (unified) card, because Contacts can refuse
-/// one and accept the other. On failure it explains in plain words and logs the full error to errors.log for diagnosis.
+/// one and accept the other. On failure it explains in plain words (the full error goes to the system log).
 func editContact(_ id: String, _ ch: J) -> (Bool, String) {
     func change(_ c: CNMutableContact) {
         if let v = ch["first_name"] as? String { c.givenName = v }
@@ -643,13 +606,7 @@ func editContact(_ id: String, _ ch: J) -> (Bool, String) {
         errors.append(NSError(domain: "AppleScript", code: r.2, userInfo: [NSLocalizedDescriptionKey: r.1]))
     }
     let account = (try? store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).first?.name) ?? nil
-    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    let detail = errors.map { e -> String in
-        let u = e.userInfo[NSUnderlyingErrorKey] as? NSError
-        return "\(e.domain) \(e.code)" + (u.map { " (underlying \($0.domain) \($0.code))" } ?? "") + " \(e.userInfo)"
-    }.joined(separator: " | ")
-    let line = "\(f.string(from: Date())) edit \(id) account=\(account ?? "?") fields=\(ch.keys.sorted()) \(detail)\n"
-    if let h = FileHandle(forWritingAtPath: path("errors.log")) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() } else { writeAtomic(Data(line.utf8), path("errors.log")) }
+    errors.forEach { NSLog("Contacts Triage edit \(id) failed: \($0)") }   // Console.app, for diagnosis
     let code = errors.last.map { "\($0.code)" } ?? "?"
     if errors.contains(where: { $0.code == 134092 }) {
         return (false, "Contacts couldn't save this card because its entry in the Contacts database is damaged (error 134092). Try editing it in the Contacts app.")
@@ -736,8 +693,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         case ("GET", "/api/cards"): return (fm.contents(atPath: path("cards.json")) ?? Data("{}".utf8), "application/json", 200)
         case ("GET", "/api/decisions"): return (json(loadDec()), "application/json", 200)
         case ("GET", "/api/dry-run"):
-            let pl = makePlan()
-            return (Data((planText(pl) + "\nDRY RUN: nothing was sent or deleted. Press Apply to do it.").utf8), "text/plain", 200)
+            return (Data((planText(makePlan()) + "\nNothing has been sent or deleted.").utf8), "text/plain", 200)
         case ("GET", "/api/progress"):
             progressLock.lock(); defer { progressLock.unlock() }
             return (json(["running": applying, "text": progressText]), "application/json", 200)
@@ -748,12 +704,14 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             let pane = ["fda": "Privacy_AllFiles", "contacts": "Privacy_Contacts", "automation": "Privacy_Automation"][b["pane"] as? String ?? ""] ?? "Privacy_AllFiles"
             DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) }
             return (json(["ok": true]), "application/json", 200)
-        case ("POST", "/api/reveal-backup"):
-            DispatchQueue.main.async { revealBackup() }
-            return (json(["ok": lastBackup != nil]), "application/json", 200)
+        case ("POST", "/api/export-deletes"):
+            lock.unlock(); defer { lock.lock() }
+            do { let (f, n) = try exportDeletes(); DispatchQueue.main.async { revealFile(f) }
+                 return (Data("Saved \(n) contacts to delete in \((f as NSString).abbreviatingWithTildeInPath).".utf8), "text/plain", 200) }
+            catch { return (Data("Couldn't save the file: \(error.localizedDescription)".utf8), "text/plain", 200) }
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
-            return (Data(applyPlan(window: window).utf8), "text/plain", 200)
+            return (Data(applyPlan(b["what"] as? String == "delete" ? "delete" : "send").utf8), "text/plain", 200)
         case ("POST", "/api/decision"):
             var d = loadDec()
             guard let id = b["id"] as? String else { return (json(["error": "no id"]), "application/json", 400) }
@@ -776,7 +734,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             let ch = b["changes"] as? J ?? [:]
             let (ok, err) = editContact(id, ch)
             if !ok { return (json(["error": err]), "application/json", 500) }
-            updateCard(&cards[i], ch); data["cards"] = cards; writeAtomic(json(data), path("cards.json"))
+            updateCard(&cards[i], ch); data["cards"] = cards; saveCards(data)
             return (json(["card": cards[i]]), "application/json", 200)
         default: return (json(["error": "not found"]), "application/json", 404)
         }
@@ -830,40 +788,16 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     }
     func saveMessage(_ m: String) {
         if m == BUILTIN_MESSAGE { UserDefaults.standard.removeObject(forKey: "defaultMessage") } else { UserDefaults.standard.set(m, forKey: "defaultMessage") }
-        lock.lock(); var d = loadCards(); d["message"] = m; writeAtomic(json(d), path("cards.json")); lock.unlock()
+        lock.lock(); var d = loadCards(); d["message"] = m; saveCards(d); lock.unlock()
         let lit = String(data: try! JSONSerialization.data(withJSONObject: [m]), encoding: .utf8)!   // a JSON string literal for the page
         web.evaluateJavaScript("window.appSetDefault && appSetDefault(\(lit)[0])")
     }
     func controlTextDidChange(_ n: Notification) { updatePreview(); saveMessage(msgField.stringValue.trimmingCharacters(in: .whitespaces)) }
     @objc func resetMessage(_ s: Any?) { msgField.stringValue = BUILTIN_MESSAGE; updatePreview(); saveMessage(BUILTIN_MESSAGE) }
 
-    @objc func backupNow(_ s: Any?) {
-        let ask = NSAlert()
-        ask.messageText = "Back up all your contacts?"
-        ask.informativeText = "Saves every contact as plain text (a vCard file you can double-click to restore, and a CSV spreadsheet) in \((BACKUP_ROOT as NSString).abbreviatingWithTildeInPath)."
-        let box = historyCheckbox(); ask.accessoryView = box
-        ask.addButton(withTitle: "Back Up"); ask.addButton(withTitle: "Cancel")
-        guard ask.runModal() == .alertFirstButtonReturn else { return }
-        let withMessages = rememberCheckbox(box)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let r = Result { try backupAll(withMessages: withMessages) }
-            DispatchQueue.main.async {
-                let a = NSAlert()
-                switch r {
-                case .success(let dir):
-                    a.messageText = "All your contacts are backed up"
-                    a.informativeText = "Saved as plain text (All Contacts.vcf and All Contacts.csv\(withMessages ? ", plus a Messages folder with one file per person" : "")) in \((dir as NSString).abbreviatingWithTildeInPath). To restore, double-click All Contacts.vcf."
-                    a.addButton(withTitle: "Show in Finder"); a.addButton(withTitle: "OK")
-                    if a.runModal() == .alertFirstButtonReturn { revealBackup() }
-                case .failure(let e):
-                    a.messageText = "Backup failed"; a.informativeText = e.localizedDescription; a.runModal()
-                }
-            }
-        }
-    }
-    @objc func showBackups(_ s: Any?) {
-        try? fm.createDirectory(atPath: BACKUP_ROOT, withIntermediateDirectories: true)
-        NSWorkspace.shared.open(URL(fileURLWithPath: BACKUP_ROOT))
+    @objc func showFiles(_ s: Any?) {   // the two plain-text files: decisions.csv and contacts-to-delete.csv
+        try? fm.createDirectory(atPath: FILES, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: DECISIONS_CSV) { revealFile(DECISIONS_CSV) } else { NSWorkspace.shared.open(URL(fileURLWithPath: FILES)) }
     }
     @objc func find(_ s: Any?) { web.evaluateJavaScript("window.appFind && appFind()") }
     @objc func undoAction(_ s: Any?) { web.evaluateJavaScript("window.appUndo && appUndo()") }
@@ -891,7 +825,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
                 do {
                     let cards = try scan()
                     let out: J = ["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards]
-                    writeAtomic(json(out), path("cards.json"))
+                    saveCards(out)
                 } catch { scanError = "Couldn't read Contacts: \(error.localizedDescription)" }
                 scanned.signal()
                 DispatchQueue.main.async { if !historyAvailable { self.askFullDiskAccess() } }
@@ -956,8 +890,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         appItem.submenu = appMenu
         let fileItem = NSMenuItem(); main.addItem(fileItem)
         let file = NSMenu(title: "File")
-        file.addItem(withTitle: "Back Up All Contacts…", action: #selector(backupNow(_:)), keyEquivalent: "b").target = self
-        file.addItem(withTitle: "Show Backups in Finder", action: #selector(showBackups(_:)), keyEquivalent: "").target = self
+        file.addItem(withTitle: "Show Files in Finder", action: #selector(showFiles(_:)), keyEquivalent: "").target = self
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = file
@@ -1014,67 +947,48 @@ if CommandLine.arguments.contains("--self-test") {
     check("saved values read back", (back?.givenName == "Zz Self-Test" && back?.phoneNumbers.count == 2 && back?.emailAddresses.first?.value == "zz@example.com", ""))
     check("missing contact explains", { let r = editContact("NOPE:ABPerson", ["first_name": "x"]); return (!r.0 && r.1.contains("isn't in Contacts"), r.1) }())
     if ENV["TRIAGE_FAKE_SEND"] != nil && ENV["TRIAGE_AUTO_CONFIRM"] != nil {
-        // Apply, with simulated sending: a text, the same person queued again, a stop mid-batch, then a real delete of this contact.
+        // The decisions file and sending/deleting, with simulated sending: a text, the same person queued again, a stop
+        // mid-batch, failures, the contacts-to-delete file, then a real delete of this throwaway contact.
         func card(_ id: String, _ name: String, _ h: String) -> J { ["id": id, "name": name, "phones": [["number": h, "label": "mobile"]], "emails": [], "to": ["handle": h, "service": "auto"]] }
         let me = card(n.identifier, "Zz Self-Test", "+14085550101")
         let others = (1...3).map { card("FAKE\($0):ABPerson", "Fake \($0)", "+1408555011\($0)") }
-        writeAtomic(json(["cards": [me] + others]), path("cards.json"))
-        func queue(_ id: String, _ a: String) { var d = loadDec(); d[id] = ["action": a, "name": "x", "message": "hello", "ts": Date().timeIntervalSince1970]; saveDec(d) }
+        saveCards(["cards": [me] + others])
+        func queue(_ id: String, _ a: String, _ m: String = "hello, \"friend\"\nsecond line") { var d = loadDec(); d[id] = ["action": a, "name": "x", "message": m, "ts": Date().timeIntervalSince1970]; saveDec(d) }
         queue(n.identifier, "message")
-        var out = applyPlan(window: nil)
-        check("apply sends", (out.contains("ok   send Zz Self-Test"), ""))
-        check("sent text becomes a keep", ((loadDec()[n.identifier] as? J)?["action"] as? String == "keep", ""))
-        queue(n.identifier, "message"); out = applyPlan(window: nil)
-        check("queued again sends again", (out.contains("SEND 1 messages") && out.contains("ok   send Zz Self-Test"), ""))
+        let row = readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }
+        check("decisions.csv is written as you go", (row?["Next step"] == "text" && row?["Message"] == "hello, \"friend\"\nsecond line" && row?["Phone"] == "+14085550101", "\(row ?? [:])"))
+        check("decisions.csv reads back (resume)", ((loadDec()[n.identifier] as? J)?["message"] as? String == "hello, \"friend\"\nsecond line", ""))
+        var out = applyPlan("send")
+        check("send messages", (out.contains("ok   Zz Self-Test"), out))
+        check("sent is recorded in decisions.csv", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("sent "), ""))
+        check("a sent text isn't sent twice", (applyPlan("send").contains("No texts left"), ""))
+        queue(n.identifier, "message"); out = applyPlan("send")
+        check("queued again sends again", (out.contains("ok   Zz Self-Test"), ""))
         setenv("TRIAGE_FAKE_DELAY", "0.5", 1)
         for o in others { queue(o["id"] as! String, "message") }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) { progressLock.lock(); cancelApply = true; progressLock.unlock() }
-        out = applyPlan(window: nil)
-        check("stop mid-batch", (out.contains("Stopped. ") && out.contains("not done yet"), out.components(separatedBy: "\n").filter { $0.hasPrefix("ok") || $0.hasPrefix("Stopped") }.joined(separator: " / ")))
-        out = applyPlan(window: nil)
-        check("apply again finishes the rest", (out.contains("Done.") && !out.contains("Stopped"), ""))
+        out = applyPlan("send")
+        check("stop mid-batch", (out.contains("Stopped. ") && out.contains("not done yet"), ""))
+        check("send again finishes the rest", (applyPlan("send").contains("Done.") , ""))
         setenv("TRIAGE_FAKE_DELAY", "0", 1)
-        setenv("TRIAGE_FAKE_SEND", "fail", 1); queue(n.identifier, "message"); out = applyPlan(window: nil)
-        check("no iMessage or SMS account explains", (out.contains("FAIL send Zz Self-Test Messages has no iMessage or SMS account"), ""))
-        check("failed text stays queued", ((loadDec()[n.identifier] as? J)?["action"] as? String == "message", ""))
-        setenv("TRIAGE_FAKE_SEND", "deny", 1); out = applyPlan(window: nil)
+        setenv("TRIAGE_FAKE_SEND", "fail", 1); queue(n.identifier, "message"); out = applyPlan("send")
+        check("no iMessage or SMS account explains", (out.contains("FAIL Zz Self-Test Messages has no iMessage or SMS account"), ""))
+        check("a failure is recorded and stays queued", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("failed") && !makePlan().sends.isEmpty, ""))
+        setenv("TRIAGE_FAKE_SEND", "deny", 1); out = applyPlan("send")
         check("not allowed to control Messages explains", (out.contains("isn't allowed to control Messages") && out.contains("Automation"), ""))
         setenv("TRIAGE_FAKE_SEND", "ok", 1)
-        do {   // message history, from a made-up Messages database
-            let fake = path("test-chat.db"); var h: OpaquePointer?
-            sqlite3_open(fake, &h)
-            let now = Int64((Date().timeIntervalSince1970 - APPLE - 3600) * 1e9)
-            sqlite3_exec(h, """
-                create table chat (ROWID integer primary key, chat_identifier text, style integer);
-                create table message (ROWID integer primary key, date integer, is_from_me integer, text text, attributedBody blob, service text,
-                  associated_message_type integer, handle_id integer, cache_has_attachments integer, item_type integer);
-                create table chat_message_join (chat_id integer, message_id integer);
-                insert into chat values (1, '+14085550101', 45);
-                insert into message values (1, \(now), 0, 'Dinner Friday?', null, 'iMessage', 0, 1, 0, 0);
-                insert into message values (2, \(now + 60_000_000_000), 1, 'Yes, see you then', null, 'iMessage', 0, 1, 0, 0);
-                insert into chat_message_join values (1, 1); insert into chat_message_join values (1, 2);
-                """, nil, nil, nil)
-            sqlite3_close(h)
-            MESSAGES_DB = fake; WHATSAPP_DB = path("none.sqlite")
-            let dir = try backupAll(withMessages: true)
-            let txt = (try? String(contentsOfFile: dir + "/Messages/Zz Self-Test Contacts Triage.txt", encoding: .utf8)) ?? ""
-            check("backup with messages: one file per person", (txt.contains("Them: Dinner Friday?") && txt.contains("Me: Yes, see you then"),
-                  ((try? fm.contentsOfDirectory(atPath: dir + "/Messages")) ?? []).joined(separator: ", ")))
-            check("backup with messages: only people with messages", (((try? fm.contentsOfDirectory(atPath: dir + "/Messages")) ?? []).count == 1, ""))
-        } catch { check("backup with messages", (false, "\(error)")) }
+        queue(n.identifier, "delete")
         do {
-            let dir = try backupAll()
-            var count = 0; try store.enumerateContacts(with: { let r = CNContactFetchRequest(keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor]); r.unifyResults = false; return r }()) { _, _ in count += 1 }
-            let vcf = try CNContactVCardSerialization.contacts(with: Data(contentsOf: URL(fileURLWithPath: dir + "/All Contacts.vcf")))
-            let csv = try String(contentsOfFile: dir + "/All Contacts.csv", encoding: .utf8)
-            let rows = csv.components(separatedBy: "\r\n").filter { !$0.isEmpty }.count - 1   // fields with line breaks are quoted, never split rows here
-            check("backup: vCard has every contact", (vcf.count == count, "\(vcf.count) of \(count)"))
-            check("backup: CSV has every contact", (rows >= count && csv.contains("Zz Self-Test"), "\(rows) rows"))
-            check("backup: README", (fm.fileExists(atPath: dir + "/README.txt"), ""))
-        } catch { check("backup", (false, "\(error)")) }
-        queue(n.identifier, "delete"); out = applyPlan(window: nil)
-        check("apply deletes (with backup)", (out.contains("ok   delete Zz Self-Test") && out.contains("Backup of every contact"), ""))
+            let (f, c) = try exportDeletes()
+            let r = readCSV(f).first { $0["Contact ID"] == n.identifier }
+            check("export contacts to delete", (c == 1 && r?["Status"] == "to delete" && r?["First"] == "Zz Self-Test" && (r?["Emails"] ?? "").contains("zz@example.com"), "\(r ?? [:])"))
+        } catch { check("export contacts to delete", (false, "\(error)")) }
+        out = applyPlan("delete")
+        check("delete contacts", (out.contains("ok   Zz Self-Test") && out.contains("Saved 1 contacts"), out))
+        check("deleted contact stays in the export, marked deleted", ((readCSV(DELETES_CSV).first { $0["Contact ID"] == n.identifier }?["Status"] ?? "").hasPrefix("deleted "), ""))
+        check("deleted is recorded in decisions.csv", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("deleted "), ""))
         check("deleted card leaves the list", (!((loadCards()["cards"] as? [J]) ?? []).contains { $0["id"] as? String == n.identifier }, ""))
+        check("only two files", (Set((try? fm.contentsOfDirectory(atPath: FILES)) ?? []) == ["decisions.csv", "contacts-to-delete.csv"], ((try? fm.contentsOfDirectory(atPath: FILES)) ?? []).joined(separator: ", ")))
     } else { check("delete", deleteContact(n.identifier)) }
     exit(failed ? 1 : 0)
 }
@@ -1082,9 +996,11 @@ if CommandLine.arguments.contains("--scan") {
     try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
     do {
         let cards = try scan()
-        writeAtomic(json(["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards]), path("cards.json"))
+        saveCards(["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards])
         let n = { (k: String) in cards.filter { $0["cls"] as? String == k }.count }
         print("\(cards.count) contacts: \(n("live")) live, \(n("warm")) warm, \(n("stale")) stale, \(n("dead")) dead\(historyAvailable ? "" : " (no message history)")")
+        let d = loadDec(), ids = Set(cards.map { $0["id"] as! String })
+        print("\(DECISIONS_CSV): \(d.count) decisions, \(d.keys.filter { ids.contains($0) }.count) match a contact on this Mac")
         print(planText(makePlan()), terminator: "")
         exit(0)
     } catch { print("Couldn't read Contacts: \(error)"); exit(1) }

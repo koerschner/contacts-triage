@@ -124,7 +124,7 @@ class AppSmoke(unittest.TestCase):
         """Edits and deletes a throwaway contact with the app's own code, and runs Apply with simulated sending
         (re-queue, stop mid-batch, no account, Messages not allowed). Adds and removes one contact named "Zz Self-Test"."""
         with tempfile.TemporaryDirectory() as d:
-            env = dict(os.environ, TRIAGE_DIR=d, TRIAGE_BACKUP_DIR=d, TRIAGE_FAKE_SEND='ok', TRIAGE_AUTO_CONFIRM='1')
+            env = dict(os.environ, TRIAGE_DIR=d, TRIAGE_FILES=os.path.join(d, 'files'), TRIAGE_FAKE_SEND='ok', TRIAGE_AUTO_CONFIRM='1')
             r = subprocess.run([APP_BIN, '--self-test'], env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertNotIn('FAIL ', r.stdout.replace('FAIL send', ''))
