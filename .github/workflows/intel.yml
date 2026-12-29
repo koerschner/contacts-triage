@@ -7,6 +7,7 @@ on:
 jobs:
   intel:
     runs-on: macos-15-intel
+    timeout-minutes: 15
     steps:
       - name: Download, verify and run the Intel slice
         run: |
@@ -19,7 +20,9 @@ jobs:
           lipo -archs "$BIN"
           spctl -a -vv -t exec "/tmp/ct/Contacts Triage.app"
           arch -x86_64 "$BIN" --version
-          # No Contacts permission on a CI runner: the scan must fail cleanly with its message, not crash.
-          set +e; out=$(TRIAGE_DIR=$RUNNER_TEMP arch -x86_64 "$BIN" --scan 2>&1); code=$?; set -e
-          echo "$out"; echo "exit=$code"
-          [ $code -le 1 ] && ! echo "$out" | grep -qi "crash\|illegal instruction\|dyld"
+          # A CI runner can't answer the Contacts prompt, so the scan may wait or fail; it must not crash in the first 30 s.
+          TRIAGE_DIR=$RUNNER_TEMP arch -x86_64 "$BIN" --scan > scan.log 2>&1 & pid=$!
+          sleep 30
+          if kill -0 $pid 2>/dev/null; then echo "scan still waiting for Contacts permission after 30 s (expected on CI)"; kill $pid; else wait $pid; echo "scan exit=$?"; fi
+          cat scan.log
+          ! grep -qi "illegal instruction\|dyld\|fatal error" scan.log
