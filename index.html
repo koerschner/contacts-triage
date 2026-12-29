@@ -41,6 +41,7 @@
   #bar { height:2px; background:var(--line); } #bar i { display:block; height:2px; background:var(--fg); width:0; transition:width .2s; }
   header { display:flex; align-items:center; gap:18px; padding:14px 22px; font-size:13px; color:var(--dim); }
   header .sp { flex:1; }
+  #chips { display:flex; gap:14px; }
   .chip { color:var(--dim); } .chip.on { color:var(--fg); } .chip b { font-weight:400; opacity:.6; margin-left:4px; }
   header button:hover { color:var(--fg); }
   main { flex:1; display:flex; justify-content:center; overflow:auto; padding:3vh 22px 0; }
@@ -130,7 +131,7 @@
 <div id="bar" aria-hidden="true"><i></i></div>
 <header>
   <span id="count"></span>
-  <span id="chips" style="display:flex;gap:14px"></span>
+  <span id="chips"></span>
   <span class="sp"></span>
   <input id="q" type="search" placeholder="Find" aria-label="Find a contact by name, number or email" autocomplete="off" spellcheck="false">
   <span id="tally"></span>

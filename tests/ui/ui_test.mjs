@@ -93,6 +93,7 @@ const ok = (name) => console.log("ok  ", name);
   assert.equal(await pg.textContent("#mergeall"), "Merge all (2)", "every group can be merged");
   assert.ok(!/\b(keep|text|delete)\b/.test(await pg.evaluate(() => document.body.innerText)), "no keep/text/delete anywhere on the merge page");
   assert.equal(await pg.locator("[data-merge]:disabled").count(), 0, "every Merge button is live");
+  for (const sel of ["#chips", "#count", "#tally", "#q", "#rvbtn"]) assert.ok(!(await pg.isVisible(sel)), `${sel} is hidden on the merge page`);
   if (shots) await pg.screenshot({ path: `${shots}/merge.png` });
   await pg.click("#mergeall");
   await pg.waitForFunction(() => !document.body.classList.contains("mg"), null, { timeout: 5000 });
