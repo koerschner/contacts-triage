@@ -28,7 +28,9 @@
   .mg-cards { flex:2 1 380px; display:flex; flex-direction:column; gap:8px; } .mg-res { flex:1 1 240px; }
   .mg-c b, .mg-res b { font-weight:600; } .mg-btns { display:flex; gap:8px; flex:none; align-items:center; }
   .mg-btns button, .mg-choice button { padding:6px 12px; border-radius:8px; background:var(--btn); font-size:13px; }
-  .mg-choice { display:flex; gap:6px; margin-top:8px; } .mg-choice button.on { background:var(--fg); color:var(--bg); }
+  .mg-choice { display:flex; gap:6px; margin-top:8px; border-radius:10px; } .mg-choice button.on { background:var(--fg); color:var(--bg); }
+  .mg-btns button.needs { opacity:.5; } .mg-st { font-size:13px; color:var(--dim); max-width:260px; } .mg-st.err { color:var(--dead); } .mg-choice.flash { outline:2px solid var(--stale); outline-offset:3px; }
+  .mg-btns button:disabled, .act:disabled { opacity:.45; cursor:default; }
   .banner { max-width:640px; margin:0 auto 14px; padding:10px 14px; border-radius:10px; background:var(--btn); font-size:14px; color:var(--fg); }
   .banner button { text-decoration:underline; text-underline-offset:3px; }
   @media (prefers-reduced-motion: reduce) { #card, #bar i, #toast { transition:none !important; } }
@@ -396,12 +398,15 @@ function showMerges() {
       <div class="mg-cards">${g.cards.map(c => `<div class="mg-c"><b>${esc(c.name)}</b>${c.decision ? ` <span class="done-tag">${decTag(c.decision)}</span>` : ''}<div class="meta">${line(c)}</div></div>`).join('')}</div>
       <div class="mg-res"><div class="sec" style="margin-top:0">After merge</div><b>${esc(g.merged.name)}</b><div class="meta">${line({phones: g.merged.phones, emails: g.merged.emails})}</div>
         ${g.conflict ? `<div class="mg-choice">${['keep','message','delete'].map(a => `<button data-choose="${a}" class="${choice[k] === a ? 'on' : ''}">${a === 'message' ? 'text' : a}</button>`).join('')}</div>` : ''}</div>
-      <div class="mg-btns"><button data-merge="1" ${g.conflict && !choice[k] ? 'disabled' : ''}>Merge</button><button data-skip="1">Skip</button></div></div>`; }).join('');
+      <div class="mg-btns"><span class="mg-st" role="status"></span><button data-merge="1" class="${g.conflict && !choice[k] ? 'needs' : ''}">Merge</button><button data-skip="1">Skip</button></div></div>`; }).join('');
 }
-async function mergeOne(k) {
+async function mergeOne(k) {   // the row itself says what's happening: Merging…, then the error if it fails
   const g = MERGES.find(x => x.ids.join('|') === k), a = choice[k];
+  const row = [...document.querySelectorAll('.mg-g')].find(r => r.dataset.ids === k), st = row && row.querySelector('.mg-st');
+  if (st) { st.className = 'mg-st'; st.textContent = 'Merging…'; }
   const r = await post('/api/merge', {ids: g.ids, action: a, message: a === 'message' ? defaultFor({name: g.merged.name}) : ''}).catch(e => ({error: String(e)}));
-  if (r.error) { $('#mstatus').textContent = r.error; return false; }   // plain words from the app, naming the contact
+  if (r.error) { if (st) { st.className = 'mg-st err'; st.textContent = r.error; } else $('#mstatus').textContent = r.error; return false; }
+  if (st) st.textContent = 'Merged';
   return true;
 }
 async function afterMerges() {
@@ -417,19 +422,21 @@ document.addEventListener('click', async e => {
   const t = e.target, g = t.closest && t.closest('.mg-g'), k = g && g.dataset.ids;
   if (t.dataset.choose && k) { choice[k] = t.dataset.choose; showMerges(); }
   else if (t.dataset.skip && k) { await post('/api/merge-skip', {ids: k.split('|')}); MERGES = MERGES.filter(x => x.ids.join('|') !== k); MERGES.length ? showMerges() : leaveMerges(); }
+  else if (t.dataset.merge && k && !choice[k] && MERGES.find(x => x.ids.join('|') === k)?.conflict) {   // conflict: point at the choice
+    const c = g.querySelector('.mg-choice'); c.classList.remove('flash'); void c.offsetWidth; c.classList.add('flash'); c.querySelector('button').focus();
+  }
   else if (t.dataset.merge && k) { t.disabled = true; $('#mstatus').textContent = ''; if (await mergeOne(k)) afterMerges(); else t.disabled = false; }
   else if (t.id === 'mergedone') leaveMerges();
   else if (t.id === 'mergeall') {
     const ready = MERGES.filter(x => !x.conflict || choice[x.ids.join('|')]);
-    if (!(await post('/api/confirm-merge-all', {count: ready.length})).ok) return;
+    if (!(await post('/api/confirm-merge-all', {count: ready.length})).ok) { $('#mstatus').textContent = 'Cancelled.'; return; }
     t.disabled = true; const failed = [];
     for (const [i, x] of ready.entries()) {
       $('#mstatus').textContent = `Merging ${i + 1} of ${ready.length}`;
-      const r = await post('/api/merge', {ids: x.ids, action: choice[x.ids.join('|')], message: defaultFor({name: x.merged.name})}).catch(e => ({error: String(e)}));
-      if (r.error) failed.push(r.error);
+      if (!(await mergeOne(x.ids.join('|')))) failed.push(([...document.querySelectorAll('.mg-g')].find(r => r.dataset.ids === x.ids.join('|'))?.querySelector('.mg-st')?.textContent) || x.merged.name);
     }
     await afterMerges();
-    $('#mstatus').innerHTML = failed.map(esc).join('<br>');
+    $('#mstatus').innerHTML = failed.map(esc).join('<br>'); $('#mstatus').scrollIntoView({block: 'nearest'});
   }
 });
 window.appSetDefault = m => { DEFAULT = m; if (DATA) DATA.message = m; if (!document.body.classList.contains('rv') && !editing) render(); };
@@ -536,7 +543,8 @@ const TOUCH = matchMedia('(pointer:coarse)').matches;
 })();
 // ---- Static mode (no Mac server behind the page, e.g. the public website): an iPhone .vcf parsed in the browser, or the demo deck.
 // Decisions live in this browser only (localStorage per file); nothing is uploaded.
-const APP = document.body.hasAttribute('data-app');   // the Mac app (Contacts Triage.app) serves the page
+const APP = document.body.hasAttribute('data-app');
+if (APP) window.addEventListener('error', e => fetch('/api/log', {method: 'POST', body: JSON.stringify({msg: String(e.message) + ' @' + e.lineno})}).catch(() => {}));   // the Mac app (Contacts Triage.app) serves the page
 let STATIC = null;   // null when a Mac runner serves the page; else {key, raw: {id: vcard text}}
 async function localApi(u, b) {
   if (u === '/api/decision') {

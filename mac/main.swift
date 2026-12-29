@@ -6,6 +6,11 @@ import Cocoa
 import Contacts
 import SQLite3
 import WebKit
+import os
+
+/// Diagnostics go to the macOS log only (Console.app, subsystem com.koerschner.contacts-triage), never to a file.
+let diagLog = Logger(subsystem: "com.koerschner.contacts-triage", category: "app")
+func diag(_ s: String) { diagLog.notice("\(s, privacy: .public)") }
 
 let APPLE = 978307200.0
 let YEAR = 365.25 * 86400
@@ -831,7 +836,7 @@ func editContact(_ id: String, _ ch: J) -> (Bool, String) {
         errors.append(NSError(domain: "AppleScript", code: r.2, userInfo: [NSLocalizedDescriptionKey: r.1]))
     }
     let account = (try? store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).first?.name) ?? nil
-    errors.forEach { NSLog("Contacts Triage edit \(id) failed: \($0)") }   // Console.app, for diagnosis
+    errors.forEach { diag("edit \(id) failed: \($0)") }
     let code = errors.last.map { "\($0.code)" } ?? "?"
     if errors.contains(where: { $0.code == 134092 }) {
         return (false, "Contacts couldn't save this card because its entry in the Contacts database is damaged (error 134092). Try editing it in the Contacts app.")
@@ -896,6 +901,9 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             let (data, type, code) = self.handle(p, req.httpMethod ?? "GET", b)
+            if p.hasPrefix("/api/merge") || p.hasPrefix("/api/confirm") || p == "/api/apply" || code >= 400 {   // system log only (Console.app), for diagnosis
+                diag("\(req.httpMethod ?? "GET") \(p) -> \(code) \(code >= 400 ? String(decoding: data.prefix(300), as: UTF8.self) : "")")
+            }
             DispatchQueue.main.async {
                 guard !self.stopped.contains(ObjectIdentifier(task)) else { return }
                 let r = HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: "HTTP/1.1",
@@ -937,6 +945,9 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             do { let (f, n) = try exportDeletes(); DispatchQueue.main.async { revealFile(f) }
                  return (Data("Saved \(n) contacts to delete in \((f as NSString).abbreviatingWithTildeInPath).".utf8), "text/plain", 200) }
             catch { return (Data("Couldn't save the file: \(error.localizedDescription)".utf8), "text/plain", 200) }
+        case ("POST", "/api/log"):
+            diag("page error: \(b["msg"] as? String ?? "?")")
+            return (json(["ok": true]), "application/json", 200)
         case ("GET", "/api/merges"):
             return (json(mergeProposals()), "application/json", 200)
         case ("POST", "/api/merge-skip"):
@@ -960,9 +971,11 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             if !go { DispatchQueue.main.sync {
                 let a = NSAlert(); a.alertStyle = .warning
                 a.messageText = "Merge \(n) group\(n == 1 ? "" : "s")?"
-                a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Merge")
-                go = a.runModal() == .alertSecondButtonReturn
+                a.addButton(withTitle: "Merge")   // the default (Return); Cancel answers Escape
+                a.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+                go = a.runModal() == .alertFirstButtonReturn
             } }
+            diag("merge all (\(n) groups): \(go ? "confirmed" : "cancelled")")
             return (json(["ok": go]), "application/json", 200)
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }

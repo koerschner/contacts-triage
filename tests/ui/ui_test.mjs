@@ -92,7 +92,9 @@ const ok = (name) => console.log("ok  ", name);
   assert.equal(await pg.textContent("#mtitle"), "Duplicates (2)");
   assert.equal(await pg.textContent("#mergeall"), "Merge all (1)", "a conflict isn't merged until you choose");
   const conflict = pg.locator(".mg-g").nth(1);
-  assert.ok(await conflict.locator("[data-merge]").isDisabled());
+  await conflict.locator("[data-merge]").click();   // a conflict row's Merge answers by pointing at the choice
+  assert.ok(await conflict.locator(".mg-choice.flash").count() === 1, "Merge on a conflict row highlights keep/text/delete");
+  assert.equal(await pg.textContent("#mtitle"), "Duplicates (2)", "and merges nothing yet");
   await conflict.locator('[data-choose="keep"]').click();
   assert.equal(await pg.textContent("#mergeall"), "Merge all (2)");
   if (shots) await pg.screenshot({ path: `${shots}/merge.png` });
