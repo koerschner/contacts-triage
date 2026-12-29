@@ -26,8 +26,8 @@ def proposals():
     byid = {c['id']: c for c in cards}; out = []
     for ids in groups:
         ds = {dec[i]['action'] for i in ids if i in dec}
-        out.append(dict(ids=sorted(ids), cards=[dict(id=i, name=byid[i]['name'], phones=byid[i]['phones'], emails=[], decision=dec.get(i)) for i in ids],
-                        merged=dict(name=byid[ids[0]]['name'], phones=[byid[ids[0]]['phones'][0]['number']], emails=[]), conflict=len(ds) > 1,
+        out.append(dict(ids=sorted(ids), cards=[dict(id=i, name=byid[i]['name'], phones=byid[i]['phones'], emails=[]) for i in ids],
+                        merged=dict(name=byid[ids[0]]['name'], phones=[byid[ids[0]]['phones'][0]['number']], emails=[]),
                         decision=dec.get(ids[0]) if len(ds) == 1 else None))
     return out
 
@@ -62,8 +62,9 @@ class H(BaseHTTPRequestHandler):
         if p in ('/api/merge', '/api/merge-skip'):
             ids = sorted(b['ids']); g = next(x for x in groups if sorted(x) == ids); groups.remove(g)
             if p == '/api/merge':
+                ds = {dec[i]['action'] for i in ids if i in dec}
                 gone = ids[1]; cards[:] = [c for c in cards if c['id'] != gone]; dec.pop(gone, None)
-                if b.get('action'): dec[ids[0]] = dict(action=b['action'], name='m', message=b.get('message', ''), ts=time.time())
+                if len(ds) > 1: dec.pop(ids[0], None)   # disagreeing decisions: the merged card goes back to the queue
             return self.out({'ok': True})
         if p == '/api/confirm-merge-all': return self.out({'ok': True})
         if p == '/api/cancel': prog['cancel'] = True; return self.out({'ok': True})

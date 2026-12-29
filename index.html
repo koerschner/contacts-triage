@@ -22,14 +22,13 @@
   .act.pri { background:var(--fg); color:var(--bg); font-weight:600; } .act:disabled { opacity:.45; cursor:default; }
   .done-tag { color:var(--live); font-size:12px; flex:none; } .done-tag.fail { color:var(--dead); }
   #merge { display:none; flex:1; overflow:auto; padding:10px 22px 40px; } body.mg #merge { display:block; }
-  body.mg main, body.mg footer, body.mg #review, body.mg header #chips, body.mg header #q, body.mg header #rvbtn { display:none; }
+  body.mg main, body.mg footer, body.mg #review, body.mg header #chips, body.mg header #q, body.mg header #rvbtn, body.mg header #tally, body.mg header #count { display:none; }
   #merge .in { max-width:980px; margin:0 auto; } .mhead { display:flex; gap:10px; align-items:center; margin:6px 0 16px; } .mhead h1 { font-size:30px; } .sp { flex:1; }
   .mg-g { border-bottom:1px solid var(--line); padding:14px 0; display:flex; gap:20px; align-items:flex-start; flex-wrap:wrap; }
   .mg-cards { flex:2 1 380px; display:flex; flex-direction:column; gap:8px; } .mg-res { flex:1 1 240px; }
   .mg-c b, .mg-res b { font-weight:600; } .mg-btns { display:flex; gap:8px; flex:none; align-items:center; }
-  .mg-btns button, .mg-choice button { padding:6px 12px; border-radius:8px; background:var(--btn); font-size:13px; }
-  .mg-choice { display:flex; gap:6px; margin-top:8px; border-radius:10px; } .mg-choice button.on { background:var(--fg); color:var(--bg); }
-  .mg-btns button.needs { opacity:.5; } .mg-st { font-size:13px; color:var(--dim); max-width:260px; } .mg-st.err { color:var(--dead); } .mg-choice.flash { outline:2px solid var(--stale); outline-offset:3px; }
+  .mg-btns button { padding:6px 12px; border-radius:8px; background:var(--btn); font-size:13px; }
+  .mg-st { font-size:13px; color:var(--dim); max-width:260px; } .mg-st.err { color:var(--dead); }
   .mg-btns button:disabled, .act:disabled { opacity:.45; cursor:default; }
   .banner { max-width:640px; margin:0 auto 14px; padding:10px 14px; border-radius:10px; background:var(--btn); font-size:14px; color:var(--fg); }
   .banner button { text-decoration:underline; text-underline-offset:3px; }
@@ -383,28 +382,25 @@ async function setDec(id, action, message) {
 // Edit › Undo (⌘Z) in the Mac app: undo typing inside a field, otherwise undo the last swipe.
 window.appFind = () => { toggleReview(false); $('#q').focus(); $('#q').select(); };
 $('#q').addEventListener('input', () => { query = $('#q').value.trim().toLowerCase(); cur = null; render(); });
-// Duplicates first: proposals from the app, merged one group at a time; conflicting decisions need a choice.
-let MERGES = [], choice = {};
-const decTag = d => d ? (d.action === 'message' ? 'text' : d.action) : '';
+// Duplicates first, before any decisions: proposals from the app, merged one group at a time.
+let MERGES = [];
 async function loadMerges() { MERGES = APP ? await fetch('/api/merges').then(r => r.json()).catch(() => []) : []; return MERGES; }
 function showMerges() {
   document.body.classList.add('mg'); header();
-  const ready = MERGES.filter(g => !g.conflict || choice[g.ids.join('|')]);
   $('#mtitle').textContent = `Duplicates (${MERGES.length})`;
-  $('#mergeall').textContent = `Merge all (${ready.length})`; $('#mergeall').disabled = !ready.length;
+  $('#mergeall').textContent = `Merge all (${MERGES.length})`; $('#mergeall').disabled = !MERGES.length;
   const line = c => [...c.phones.map(p => esc(p.number || p)), ...c.emails.map(esc)].join(' · ');
   $('#mgroups').innerHTML = MERGES.map(g => { const k = g.ids.join('|');
     return `<div class="mg-g" data-ids="${esc(k)}">
-      <div class="mg-cards">${g.cards.map(c => `<div class="mg-c"><b>${esc(c.name)}</b>${c.decision ? ` <span class="done-tag">${decTag(c.decision)}</span>` : ''}<div class="meta">${line(c)}</div></div>`).join('')}</div>
-      <div class="mg-res"><div class="sec" style="margin-top:0">After merge</div><b>${esc(g.merged.name)}</b><div class="meta">${line({phones: g.merged.phones, emails: g.merged.emails})}</div>
-        ${g.conflict ? `<div class="mg-choice">${['keep','message','delete'].map(a => `<button data-choose="${a}" class="${choice[k] === a ? 'on' : ''}">${a === 'message' ? 'text' : a}</button>`).join('')}</div>` : ''}</div>
-      <div class="mg-btns"><span class="mg-st" role="status"></span><button data-merge="1" class="${g.conflict && !choice[k] ? 'needs' : ''}">Merge</button><button data-skip="1">Skip</button></div></div>`; }).join('');
+      <div class="mg-cards">${g.cards.map(c => `<div class="mg-c"><b>${esc(c.name)}</b><div class="meta">${line(c)}</div></div>`).join('')}</div>
+      <div class="mg-res"><div class="sec" style="margin-top:0">After merge</div><b>${esc(g.merged.name)}</b><div class="meta">${line({phones: g.merged.phones, emails: g.merged.emails})}</div></div>
+      <div class="mg-btns"><span class="mg-st" role="status"></span><button data-merge="1">Merge</button><button data-skip="1">Skip</button></div></div>`; }).join('');
 }
 async function mergeOne(k) {   // the row itself says what's happening: Merging…, then the error if it fails
-  const g = MERGES.find(x => x.ids.join('|') === k), a = choice[k];
+  const g = MERGES.find(x => x.ids.join('|') === k);
   const row = [...document.querySelectorAll('.mg-g')].find(r => r.dataset.ids === k), st = row && row.querySelector('.mg-st');
   if (st) { st.className = 'mg-st'; st.textContent = 'Merging…'; }
-  const r = await post('/api/merge', {ids: g.ids, action: a, message: a === 'message' ? defaultFor({name: g.merged.name}) : ''}).catch(e => ({error: String(e)}));
+  const r = await post('/api/merge', {ids: g.ids}).catch(e => ({error: String(e)}));
   if (r.error) { if (st) { st.className = 'mg-st err'; st.textContent = r.error; } else $('#mstatus').textContent = r.error; return false; }
   if (st) st.textContent = 'Merged';
   return true;
@@ -420,15 +416,11 @@ function leaveMerges() {
 }
 document.addEventListener('click', async e => {
   const t = e.target, g = t.closest && t.closest('.mg-g'), k = g && g.dataset.ids;
-  if (t.dataset.choose && k) { choice[k] = t.dataset.choose; showMerges(); }
-  else if (t.dataset.skip && k) { await post('/api/merge-skip', {ids: k.split('|')}); MERGES = MERGES.filter(x => x.ids.join('|') !== k); MERGES.length ? showMerges() : leaveMerges(); }
-  else if (t.dataset.merge && k && !choice[k] && MERGES.find(x => x.ids.join('|') === k)?.conflict) {   // conflict: point at the choice
-    const c = g.querySelector('.mg-choice'); c.classList.remove('flash'); void c.offsetWidth; c.classList.add('flash'); c.querySelector('button').focus();
-  }
+  if (t.dataset.skip && k) { await post('/api/merge-skip', {ids: k.split('|')}); MERGES = MERGES.filter(x => x.ids.join('|') !== k); MERGES.length ? showMerges() : leaveMerges(); }
   else if (t.dataset.merge && k) { t.disabled = true; $('#mstatus').textContent = ''; if (await mergeOne(k)) afterMerges(); else t.disabled = false; }
   else if (t.id === 'mergedone') leaveMerges();
   else if (t.id === 'mergeall') {
-    const ready = MERGES.filter(x => !x.conflict || choice[x.ids.join('|')]);
+    const ready = MERGES.slice();
     if (!(await post('/api/confirm-merge-all', {count: ready.length})).ok) { $('#mstatus').textContent = 'Cancelled.'; return; }
     t.disabled = true; const failed = [];
     for (const [i, x] of ready.entries()) {

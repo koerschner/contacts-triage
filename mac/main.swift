@@ -684,12 +684,22 @@ func mergeProposals() -> [J] {
             for e in c["emails"] as? [String] ?? [] { if seenE.insert(e.lowercased()).inserted { emails.append(e) } }
         }
         let name = cs.map { $0["name"] as? String ?? "" }.max { $0.count < $1.count } ?? ""
-        let ds = ids.compactMap { id -> J? in (dec[id] as? J).flatMap { isDone($0) ? nil : $0 } }
-        let kinds = Set(ds.map { ($0["action"] as? String ?? "") + "|" + (($0["action"] as? String) == "message" ? ($0["message"] as? String ?? "") : "") })
-        return ["ids": ids, "cards": cs.map { c in ["id": c["id"]!, "name": c["name"]!, "phones": c["phones"]!, "emails": c["emails"]!, "decision": dec[c["id"] as! String] ?? NSNull()] as J },
-                "merged": ["name": name, "phones": phones, "emails": emails], "conflict": kinds.count > 1,
-                "decision": kinds.count == 1 ? ds[0] : NSNull()] as J
+        return ["ids": ids, "cards": cs.map { c in ["id": c["id"]!, "name": c["name"]!, "phones": c["phones"]!, "emails": c["emails"]!] as J },
+                "merged": ["name": name, "phones": phones, "emails": emails], "decision": carriedDecision(ids, dec) ?? NSNull()] as J
     }
+}
+
+/// Merging comes before deciding, so the page shows no decisions. For decisions made before the merge page existed:
+/// if every decided card agrees (same next step, and the same text for texts), the merged card keeps it; otherwise it has
+/// none and goes back into the queue. A delete carries over only if every card in the group was marked delete, so a merge
+/// never turns a keep, a text, or an undecided card into a delete.
+func carriedDecision(_ ids: [String], _ dec: J) -> J? {
+    let ds = ids.compactMap { id -> J? in (dec[id] as? J).flatMap { isDone($0) ? nil : $0 } }
+    guard let first = ds.first else { return nil }
+    let key = { (d: J) in (d["action"] as? String ?? "") + "|" + ((d["action"] as? String) == "message" ? (d["message"] as? String ?? "") : "") }
+    guard Set(ds.map(key)).count == 1 else { return nil }
+    if first["action"] as? String == "delete" && ds.count < ids.count { return nil }
+    return first
 }
 
 /// After a merge: one card and one decision. The card keeps the most recent history; phones and emails are joined.
@@ -957,11 +967,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         case ("POST", "/api/merge"):
             let ids = (b["ids"] as? [String]) ?? []
             guard let p = mergeProposals().first(where: { $0["ids"] as? [String] == ids.sorted() }) else { return (json(["error": "That group changed; reload."]), "application/json", 409) }
-            var decision = p["decision"] as? J
-            if p["conflict"] as? Bool == true {
-                guard let a = b["action"] as? String, ["keep", "message", "delete"].contains(a) else { return (json(["error": "Choose keep, text or delete first."]), "application/json", 400) }
-                decision = ["action": a, "name": (p["merged"] as? J)?["name"] ?? "", "message": a == "message" ? b["message"] as? String ?? "" : "", "ts": Date().timeIntervalSince1970]
-            }
+            let decision = p["decision"] as? J
             lock.unlock(); defer { lock.lock() }
             do { let keep = try mergeContacts(ids); settleMerge(ids, keep: keep, decision: decision); return (json(["ok": true, "id": keep]), "application/json", 200) }
             catch { return (json(["error": (error as? NoAccess)?.message ?? error.localizedDescription]), "application/json", 500) }
@@ -1274,9 +1280,15 @@ if CommandLine.arguments.contains("--self-test") {
             queue(a1, "keep"); queue(a2, "delete")
             var props = mergeProposals()
             check("duplicates are proposed", (props.count == 1 && (props[0]["ids"] as? [String])?.count == 2, "\(props.count) groups"))
-            check("conflicting decisions are flagged", (props.first?["conflict"] as? Bool == true, ""))
+            check("disagreeing decisions leave the merged card undecided", (props.first?["decision"] is NSNull, ""))
+            queue(a1, "keep"); var dd = loadDec(); dd.removeValue(forKey: a2); saveDec(dd)
+            check("an undecided card doesn't block a keep", (((mergeProposals().first?["decision"] as? J)?["action"] as? String) == "keep", ""))
+            queue(a1, "delete")
+            check("a delete never carries over an undecided card", (mergeProposals().first?["decision"] is NSNull, ""))
             queue(a2, "keep"); props = mergeProposals()
-            check("matching decisions carry over", (props.first?["conflict"] as? Bool == false && (props.first?["decision"] as? J)?["action"] as? String == "keep", ""))
+            queue(a1, "keep")
+            props = mergeProposals()
+            check("matching decisions carry over", ((props.first?["decision"] as? J)?["action"] as? String == "keep", ""))
             let merged = (props.first?["merged"] as? J) ?? [:]
             check("merged preview joins everything", ((merged["phones"] as? [String])?.count == 1 && (merged["emails"] as? [String])?.count == 2 && merged["name"] as? String == "Zz Dup Test", "\(merged)"))
             do {

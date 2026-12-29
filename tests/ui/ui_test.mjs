@@ -90,18 +90,15 @@ const ok = (name) => console.log("ok  ", name);
 { const { pg, errors, done } = await page("dups");   // duplicates come first
   await pg.waitForFunction(() => document.body.classList.contains("mg"));
   assert.equal(await pg.textContent("#mtitle"), "Duplicates (2)");
-  assert.equal(await pg.textContent("#mergeall"), "Merge all (1)", "a conflict isn't merged until you choose");
-  const conflict = pg.locator(".mg-g").nth(1);
-  await conflict.locator("[data-merge]").click();   // a conflict row's Merge answers by pointing at the choice
-  assert.ok(await conflict.locator(".mg-choice.flash").count() === 1, "Merge on a conflict row highlights keep/text/delete");
-  assert.equal(await pg.textContent("#mtitle"), "Duplicates (2)", "and merges nothing yet");
-  await conflict.locator('[data-choose="keep"]').click();
-  assert.equal(await pg.textContent("#mergeall"), "Merge all (2)");
+  assert.equal(await pg.textContent("#mergeall"), "Merge all (2)", "every group can be merged");
+  assert.ok(!/\b(keep|text|delete)\b/.test(await pg.evaluate(() => document.body.innerText)), "no keep/text/delete anywhere on the merge page");
+  assert.equal(await pg.locator("[data-merge]:disabled").count(), 0, "every Merge button is live");
   if (shots) await pg.screenshot({ path: `${shots}/merge.png` });
   await pg.click("#mergeall");
   await pg.waitForFunction(() => !document.body.classList.contains("mg"), null, { timeout: 5000 });
   assert.match(await pg.textContent("#count"), /of 4/, "4 cards left after 2 merges");
-  assert.deepEqual(errors, []); await done(); ok("merge page: proposals, conflict choice, merge all, then the queue"); }
+  assert.match(await pg.textContent("#count"), /1 \/ 4 done/, "the disagreeing group's card is undecided again");
+  assert.deepEqual(errors, []); await done(); ok("merge page: no decisions shown, every Merge live, merge all, then the queue"); }
 { const { pg, errors, done } = await page("nohistory");
   await pg.waitForSelector("#nm");
   assert.equal(await pg.textContent(".banner"), "Turn on message history");
