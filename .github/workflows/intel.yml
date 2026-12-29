@@ -1,4 +1,4 @@
-# Runs a shipped Contacts Triage DMG on an Intel Mac (tm-core is Apple silicon without Rosetta). Manual only.
+# Runs a shipped Contacts Triage DMG on an Intel Mac (for checking the Intel half from an Apple silicon Mac without Rosetta). Manual only.
 name: Intel check
 on:
   workflow_dispatch:
