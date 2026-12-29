@@ -12,7 +12,7 @@ Everything stays on your Mac. The scan only reads Contacts, Messages (iMessage/S
 call history. Swiping only records decisions. Nothing is sent or deleted until you run `apply --execute`,
 which first saves a vCard backup of every contact. No dependencies beyond the Python that ships with macOS.
 """
-__version__ = '0.6.0'
+__version__ = '0.6.4'
 import collections, datetime, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 

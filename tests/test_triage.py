@@ -128,4 +128,4 @@ class AppSmoke(unittest.TestCase):
             env = dict(os.environ, TRIAGE_FILES=os.path.join(d, 'files'), TRIAGE_FAKE_SEND='ok', TRIAGE_AUTO_CONFIRM='1', TRIAGE_TEST_NO_NOTES='1')
             r = subprocess.run([APP_BIN, '--self-test'], env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            self.assertNotIn('FAIL ', r.stdout.replace('FAIL send', ''))
+            self.assertEqual([l for l in r.stdout.splitlines() if l.startswith('FAIL')], [], r.stdout)

@@ -15,6 +15,6 @@
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>© 2026 Nathan Koerschner. All rights reserved.</string>
   <key>NSContactsUsageDescription</key><string>Contacts Triage shows your contacts one at a time so you can keep, text or delete each one. Your contacts never leave this Mac.</string>
-  <key>NSAppleEventsUsageDescription</key><string>Contacts Triage asks Messages to send the texts you queued, only after you press Apply and confirm. If a contact can't be saved directly, it asks the Contacts app to save your edit.</string>
+  <key>NSAppleEventsUsageDescription</key><string>To send the texts you queued through Messages, and to save notes, edits and merges through the Contacts app.</string>
 </dict>
 </plist>
