@@ -119,3 +119,12 @@ class AppSmoke(unittest.TestCase):
             self.assertRegex(r.stdout, r'^\d+ contacts: \d+ live, \d+ warm, \d+ stale, \d+ dead')
             self.assertIn('DELETE 0 contacts', r.stdout)
             self.assertTrue(json.load(open(os.path.join(d, 'cards.json')))['cards'])
+
+    def test_self_test(self):
+        """Edits and deletes a throwaway contact with the app's own code, and runs Apply with simulated sending
+        (re-queue, stop mid-batch, no account, Messages not allowed). Adds and removes one contact named "Zz Self-Test"."""
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, TRIAGE_DIR=d, TRIAGE_BACKUP_DIR=d, TRIAGE_FAKE_SEND='ok', TRIAGE_AUTO_CONFIRM='1')
+            r = subprocess.run([APP_BIN, '--self-test'], env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertNotIn('FAIL ', r.stdout.replace('FAIL send', ''))

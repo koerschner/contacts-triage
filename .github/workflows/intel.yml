@@ -1,0 +1,25 @@
+# Runs a shipped Contacts Triage DMG on an Intel Mac (tm-core is Apple silicon without Rosetta). Manual only.
+name: Intel check
+on:
+  workflow_dispatch:
+    inputs:
+      dmg_url: { description: "DMG to test", required: true }
+jobs:
+  intel:
+    runs-on: macos-15-intel
+    steps:
+      - name: Download, verify and run the Intel slice
+        run: |
+          set -x
+          uname -m
+          curl -fsSL "${{ inputs.dmg_url }}" -o app.dmg
+          spctl -a -vv -t open --context context:primary-signature app.dmg
+          hdiutil attach -nobrowse -mountpoint /tmp/ct app.dmg
+          BIN="/tmp/ct/Contacts Triage.app/Contents/MacOS/ContactsTriage"
+          lipo -archs "$BIN"
+          spctl -a -vv -t exec "/tmp/ct/Contacts Triage.app"
+          arch -x86_64 "$BIN" --version
+          # No Contacts permission on a CI runner: the scan must fail cleanly with its message, not crash.
+          set +e; out=$(TRIAGE_DIR=$RUNNER_TEMP arch -x86_64 "$BIN" --scan 2>&1); code=$?; set -e
+          echo "$out"; echo "exit=$code"
+          [ $code -le 1 ] && ! echo "$out" | grep -qi "crash\|illegal instruction\|dyld"

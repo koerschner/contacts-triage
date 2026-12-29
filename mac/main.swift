@@ -90,11 +90,12 @@ final class DB {
         }
     }
     deinit { sqlite3_close(h) }
-    func rows(_ sql: String) throws -> [J] {
+    func rows(_ sql: String) throws -> [J] { var out: [J] = []; try each(sql) { out.append($0) }; return out }
+    /// Calls body for each row without holding the whole table in memory (Messages can have millions of rows).
+    func each(_ sql: String, _ body: (J) -> Void) throws {
         var st: OpaquePointer?
         guard sqlite3_prepare_v2(h, sql, -1, &st, nil) == SQLITE_OK else { throw NoAccess(message: String(cString: sqlite3_errmsg(h))) }
         defer { sqlite3_finalize(st) }
-        var out: [J] = []
         while true {
             let rc = sqlite3_step(st)
             if rc == SQLITE_DONE { break }
@@ -112,9 +113,8 @@ final class DB {
                 default: break
                 }
             }
-            out.append(row)
+            body(row)
         }
-        return out
     }
 }
 
@@ -172,13 +172,12 @@ func scan() throws -> [J] {
         for r in try im.rows("select ROWID, chat_identifier, style from chat") { chats[r["ROWID"] as! Int64] = r }
         var handles = [Int64: String]()
         for r in try im.rows("select ROWID, id from handle") { handles[r["ROWID"] as! Int64] = str(r["id"]) }
-        let msgs = try im.rows("""
+        try im.each("""
             select m.date, m.is_from_me, m.text, m.attributedBody, m.service, m.associated_message_type amt,
             m.handle_id, m.cache_has_attachments att, j.chat_id from message m join chat_message_join j on j.message_id=m.ROWID
             where m.item_type=0
-            """)
-        for r in msgs {
-            guard let cid = r["chat_id"] as? Int64, let ch = chats[cid], let date = num(r["date"]) else { continue }
+            """) { r in
+            guard let cid = r["chat_id"] as? Int64, let ch = chats[cid], let date = num(r["date"]) else { return }
             let ts = (date > 1e12 ? date / 1e9 : date) + APPLE
             let fromMe = (num(r["is_from_me"]) ?? 0) != 0
             if (num(ch["style"]) ?? 0) == 45 {
@@ -191,6 +190,8 @@ func scan() throws -> [J] {
                 for o in owners(handles[hid]) { groupLast[o] = max(groupLast[o] ?? 0, ts) }
             }
         }
+    } catch let e as NoAccess where e.message == "missing" {
+        // No Messages database at all (Messages never used): nothing to read, but access isn't the problem.
     } catch { historyAvailable = false }
 
     // WhatsApp for Mac (optional)
@@ -206,8 +207,8 @@ func scan() throws -> [J] {
             var sess = [Int64: J](), members = [Int64: (String?, String?)]()
             for r in try wa.rows("select Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE from ZWACHATSESSION") { sess[r["Z_PK"] as! Int64] = r }
             for r in try wa.rows("select Z_PK, ZMEMBERJID, ZCONTACTNAME from ZWAGROUPMEMBER") { members[r["Z_PK"] as! Int64] = (str(r["ZMEMBERJID"]), str(r["ZCONTACTNAME"])) }
-            for r in try wa.rows("select ZCHATSESSION, ZTEXT, ZISFROMME, ZMESSAGEDATE, ZMESSAGETYPE, ZGROUPMEMBER from ZWAMESSAGE where ZMESSAGEDATE is not null") {
-                guard let sid = r["ZCHATSESSION"] as? Int64, let se = sess[sid], let d = num(r["ZMESSAGEDATE"]) else { continue }
+            try wa.each("select ZCHATSESSION, ZTEXT, ZISFROMME, ZMESSAGEDATE, ZMESSAGETYPE, ZGROUPMEMBER from ZWAMESSAGE where ZMESSAGEDATE is not null") { r in
+                guard let sid = r["ZCHATSESSION"] as? Int64, let se = sess[sid], let d = num(r["ZMESSAGEDATE"]) else { return }
                 let ts = d + APPLE, fromMe = (num(r["ZISFROMME"]) ?? 0) != 0, type = num(se["ZSESSIONTYPE"]) ?? -1
                 if type == 0 {
                     var t = clean(str(r["ZTEXT"]))
@@ -276,9 +277,9 @@ func scan() throws -> [J] {
             if total > 0 { s += " \u{00b7} \(total) messages since \(prefix(t.values.map { $0["first"] as! String }.min()!, 4))" }
             if !cl.isEmpty { s += " \u{00b7} \(cl.count) recent calls" }
         } else if let g = groupLast[id] { s = "No direct messages; last spoke in a group chat you share \(ago(g))." }
-        else if !historyAvailable { s = "Message history is off: give Contacts Triage Full Disk Access, then reopen it." }
+        else if !historyAvailable { s = "" }   // the page explains once, in a banner
         else { s = "No messages or calls found with this person." }
-        c["cls"] = cls; c["kind"] = (c["company"] as! Bool) ? "business" : "person"; c["summary"] = s; c["to"] = to ?? NSNull()
+        c["cls"] = historyAvailable ? cls : NSNull(); c["kind"] = (c["company"] as! Bool) ? "business" : "person"; c["summary"] = s; c["to"] = to ?? NSNull()
         c["last"] = last.map { ["ts": $0.0, "channel": $0.1] } ?? NSNull()
         c["threads"] = t
         c["calls"] = cl.last.map { lc in ["count": cl.count, "last": iso(lc.0)!, "outgoing": lc.2, "minutes": (lc.1 / 6).rounded() / 10] } ?? NSNull()
@@ -286,8 +287,9 @@ func scan() throws -> [J] {
     }
     let order = ["live": 0, "warm": 1, "stale": 2, "dead": 3]
     func lastTs(_ c: J) -> Double { ((c["last"] as? J)?["ts"] as? Double) ?? 0 }
+    func rank(_ c: J) -> Int { order[c["cls"] as? String ?? ""] ?? 4 }
     cards.sort {
-        let a = (order[$0["cls"] as! String]!, -lastTs($0)), b = (order[$1["cls"] as! String]!, -lastTs($1))
+        let a = (rank($0), -lastTs($0)), b = (rank($1), -lastTs($1))
         if a != b { return a < b }
         return ($0["name"] as! String).lowercased() < ($1["name"] as! String).lowercased()
     }
@@ -307,21 +309,15 @@ struct Plan { var sends: [(J, String)] = [], deletes: [J] = [], keeps: [J] = [],
 func makePlan() -> Plan {
     let cards = Dictionary(((loadCards()["cards"] as? [J]) ?? []).map { ($0["id"] as! String, $0) }, uniquingKeysWith: { a, _ in a })
     let dec = loadDec()
-    var done = Set<String>()
-    if let log = try? String(contentsOfFile: path("applied.jsonl"), encoding: .utf8) {
-        for l in log.split(separator: "\n") {
-            if let e = (try? JSONSerialization.jsonObject(with: Data(l.utf8))) as? J, e["ok"] as? Bool == true { done.insert("\(e["step"]!)|\(e["id"]!)") }
-        }
-    }
     var p = Plan(); p.total = cards.count; p.decided = dec.count
     var seen = Set<String>()
     let items = dec.compactMap { k, v -> (String, J)? in (v as? J).map { (k, $0) } }.sorted { (num($0.1["ts"]) ?? 0) < (num($1.1["ts"]) ?? 0) }
     for (cid, d) in items {
         guard let c = cards[cid] else { continue }
         let a = d["action"] as? String
-        if a == "delete" { if !done.contains("delete|\(cid)") { p.deletes.append(c) } }
+        if a == "delete" { p.deletes.append(c) }
         else if a == "message", let to = c["to"] as? J, let h = to["handle"] as? String, !seen.contains(h) {
-            seen.insert(h); if !done.contains("send|\(cid)") { p.sends.append((c, d["message"] as? String ?? "")) }
+            seen.insert(h); p.sends.append((c, d["message"] as? String ?? ""))
         } else { p.keeps.append(c) }
     }
     return p
@@ -345,7 +341,19 @@ func appleScriptString(_ s: String) -> String {
     "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
 }
 
-func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, String) {
+let ENV = ProcessInfo.processInfo.environment
+let NOT_ALLOWED = -1743   // errAEEventNotPermitted: the user said no to "control Messages"
+
+/// Returns ok, a detail line, and the AppleScript error number. TRIAGE_FAKE_SEND=ok|fail|deny simulates Messages for tests.
+func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, String, Int) {
+    if let fake = ProcessInfo.processInfo.environment["TRIAGE_FAKE_SEND"] {
+        Thread.sleep(forTimeInterval: Double(ProcessInfo.processInfo.environment["TRIAGE_FAKE_DELAY"] ?? "") ?? 0.2)
+        switch fake {
+        case "ok": return (true, "via \(service) (simulated)", 0)
+        case "deny": return (false, "not allowed to control Messages (simulated)", NOT_ALLOWED)
+        default: return (false, "no \(service) account in Messages (simulated)", -1728)
+        }
+    }
     let src = """
     tell application "Messages"
       set s to 1st account whose service type = \(service == "iMessage" ? "iMessage" : "SMS")
@@ -355,17 +363,30 @@ func sendMessage(_ handle: String, _ text: String, _ service: String) -> (Bool, 
     var err: NSDictionary?
     var ok = false
     DispatchQueue.main.sync { ok = NSAppleScript(source: src)?.executeAndReturnError(&err) != nil }
-    return (ok, ok ? "via \(service)" : (err?[NSAppleScript.errorMessage] as? String ?? "failed"))
+    let n = err?[NSAppleScript.errorNumber] as? Int ?? 0
+    if ok { return (true, "via \(service)", 0) }
+    if n == -1728 { return (false, "no \(service) account in Messages", n) }
+    return (false, err?[NSAppleScript.errorMessage] as? String ?? "failed", n)
 }
 
 func backupAll() throws -> String {
-    let keys = [CNContactVCardSerialization.descriptorForRequiredKeys()]
+    let keys: [CNKeyDescriptor] = [CNContactVCardSerialization.descriptorForRequiredKeys(), CNContactImageDataKey as CNKeyDescriptor]
     var all: [CNContact] = []
     let req = CNContactFetchRequest(keysToFetch: keys); req.unifyResults = false
     try store.enumerateContacts(with: req) { c, _ in all.append(c) }
-    let data = try CNContactVCardSerialization.data(with: all)
+    // Apple's vCard export leaves photos out, so add each contact's photo back as a PHOTO line.
+    var data = Data()
+    for c in all {
+        var card = String(decoding: try CNContactVCardSerialization.data(with: [c]), as: UTF8.self)
+        if let img = c.imageData, let r = card.range(of: "END:VCARD", options: .backwards) {
+            let b64 = img.base64EncodedString(options: [.lineLength76Characters, .endLineWithCarriageReturn, .endLineWithLineFeed])
+                .replacingOccurrences(of: "\r\n", with: "\r\n ")
+            card.replaceSubrange(r, with: "PHOTO;ENCODING=b;TYPE=JPEG:" + b64 + "\r\nEND:VCARD")
+        }
+        data.append(Data(card.utf8))
+    }
     let stamp = { () -> String in let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd-HHmmss"; return f.string(from: Date()) }()
-    let dir = HOME + "/Documents"
+    let dir = ENV["TRIAGE_BACKUP_DIR"] ?? HOME + "/Documents"
     let f = dir + "/contacts-backup-\(stamp).vcf"
     try data.write(to: URL(fileURLWithPath: f))
     guard data.count > 0 else { throw NoAccess(message: "empty backup") }
@@ -373,6 +394,7 @@ func backupAll() throws -> String {
 }
 
 func deleteContact(_ id: String) -> (Bool, String) {
+    if ENV["TRIAGE_FAKE_DELETE"] != nil { return (true, "(simulated)") }
     do {
         let c = try store.unifiedContact(withIdentifier: id, keysToFetch: [CNContactIdentifierKey as CNKeyDescriptor])
         let r = CNSaveRequest(); r.delete(c.mutableCopy() as! CNMutableContact); try store.execute(r)
@@ -380,21 +402,44 @@ func deleteContact(_ id: String) -> (Bool, String) {
     } catch { return (false, error.localizedDescription) }
 }
 
+/// Called right after each text or deletion succeeds, so a stop, crash or second Apply never repeats it:
+/// a sent text becomes a plain keep (remembering what was sent), a deleted contact leaves the cards and the decisions.
+func settle(_ id: String, sent: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    var d = loadDec()
+    if sent { if var e = d[id] as? J { e["action"] = "keep"; e["sent"] = e["message"]; e.removeValue(forKey: "message"); d[id] = e } }
+    else {
+        d.removeValue(forKey: id)
+        var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { $0["id"] as? String != id }; writeAtomic(json(data), path("cards.json"))
+    }
+    saveDec(d)
+}
+
+let progressLock = NSLock()
+var applying = false, cancelApply = false, progressText = ""
+func setProgress(_ t: String) { progressLock.lock(); progressText = t; progressLock.unlock() }
+
 /// Runs off the main thread. Asks once in a native dialog, with the exact counts, before anything is sent or deleted.
+/// Works through the plan one item at a time, so "Stop" (cancelApply) takes effect after the current item.
 func applyPlan(window: NSWindow?) -> String {
+    progressLock.lock()
+    if applying { progressLock.unlock(); return "Already applying. Wait for it to finish." }
+    applying = true; cancelApply = false; progressText = ""
+    progressLock.unlock()
+    defer { progressLock.lock(); applying = false; progressLock.unlock() }
     let p = makePlan()
     var o = planText(p)
     if p.sends.isEmpty && p.deletes.isEmpty { return o + "\nNothing to send or delete." }
-    var go = false
-    DispatchQueue.main.sync {
+    var go = ENV["TRIAGE_AUTO_CONFIRM"] != nil && ENV["TRIAGE_FAKE_SEND"] != nil   // tests only: never with real sending
+    if !go { DispatchQueue.main.sync {
         let a = NSAlert()
         a.messageText = "Send \(p.sends.count) text\(p.sends.count == 1 ? "" : "s") and delete \(p.deletes.count) contact\(p.deletes.count == 1 ? "" : "s")?"
         a.informativeText = (p.deletes.isEmpty ? "" : "A backup of all your contacts is saved to your Documents folder first. Double-click it to restore.\n\n")
             + "Texts go out through Messages. This can't be undone."
-        a.addButton(withTitle: "Cancel"); a.addButton(withTitle: p.phrase.capitalized)
+        a.addButton(withTitle: "Cancel"); a.addButton(withTitle: p.deletes.isEmpty ? "Send" : p.sends.isEmpty ? "Delete" : "Send and Delete")
         a.alertStyle = .warning
         go = a.runModal() == .alertSecondButtonReturn
-    }
+    } }
     if !go { return o + "\nCancelled: nothing was sent or deleted." }
     if !p.deletes.isEmpty {
         do { o += "\nBackup of every contact: \(try backupAll()) (double-click it to restore)\n" }
@@ -407,29 +452,41 @@ func applyPlan(window: NSWindow?) -> String {
         else { writeAtomic(line + Data("\n".utf8), path("applied.jsonl")) }
         o += (ok ? "ok   " : "FAIL ") + step + " " + (c["name"] as! String) + " " + detail + "\n"
     }
-    for (c, m) in p.sends {
+    func stopped() -> Bool { progressLock.lock(); defer { progressLock.unlock() }; return cancelApply }
+    var deleted = Set<String>(), sent = Set<String>(), notDone = 0, blocked = false
+    for (i, (c, m)) in p.sends.enumerated() {
+        if stopped() || blocked { notDone += 1; continue }
+        setProgress(o + "\nSending \(i + 1) of \(p.sends.count)…")
         let to = c["to"] as! J, h = to["handle"] as! String
-        var res = (false, "")
-        for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) { res = sendMessage(h, m, s); if res.0 { break } }
-        record("send", c, res.0, res.1); Thread.sleep(forTimeInterval: 1.5)
+        var res = (false, "", 0), errs: [String] = []
+        for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) {
+            res = sendMessage(h, m, s); if res.0 || res.2 == NOT_ALLOWED { break }; errs.append(res.1)
+        }
+        if res.2 == NOT_ALLOWED {
+            blocked = true; notDone += 1
+            o += "\nContacts Triage isn't allowed to control Messages, so no texts were sent. Turn it on in System Settings › Privacy & Security › Automation, then press Apply again.\n"
+            continue
+        }
+        if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
+            res.1 = "Messages has no iMessage or SMS account (sign in to iMessage, or turn on Text Message Forwarding on your iPhone)"
+        } else if !res.0 { res.1 = errs.joined(separator: "; ") }
+        record("send", c, res.0, res.1); if res.0 { sent.insert(c["id"] as! String); settle(c["id"] as! String, sent: true) }
+        if ENV["TRIAGE_FAKE_SEND"] == nil { Thread.sleep(forTimeInterval: 1.5) }
     }
-    var deleted = Set<String>(), sent = Set<String>()
-    for (c, _) in p.sends where o.contains("ok   send \(c["name"] as! String)") { sent.insert(c["id"] as! String) }
-    for c in p.deletes { let r = deleteContact(c["id"] as! String); record("delete", c, r.0, r.1); if r.0 { deleted.insert(c["id"] as! String) } }
-    lock.lock()
-    var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { !deleted.contains($0["id"] as! String) }
-    writeAtomic(json(data), path("cards.json"))
-    var d = loadDec()
-    for id in deleted { d.removeValue(forKey: id) }
-    for id in sent { if var e = d[id] as? J { e["action"] = "keep"; e["sent"] = e["message"]; e.removeValue(forKey: "message"); d[id] = e } }
-    saveDec(d); lock.unlock()
-    return o + "\nDone. Log: \(path("applied.jsonl"))"
+    for (i, c) in p.deletes.enumerated() {
+        if stopped() { notDone += 1; continue }
+        setProgress(o + "\nDeleting \(i + 1) of \(p.deletes.count)…")
+        let r = deleteContact(c["id"] as! String); record("delete", c, r.0, r.1); if r.0 { deleted.insert(c["id"] as! String); settle(c["id"] as! String, sent: false) }
+    }
+    if stopped() && notDone > 0 { o += "\nStopped. \(notDone) not done yet; press Apply again to finish them.\n" }
+
+    return o + "\n\(stopped() ? "Stopped" : "Done"). Log: \(path("applied.jsonl"))"
 }
 
+/// Saves the changed fields. Tries the exact stored record first, then the linked (unified) card, because Contacts can refuse
+/// one and accept the other. On failure it explains in plain words and logs the full error to errors.log for diagnosis.
 func editContact(_ id: String, _ ch: J) -> (Bool, String) {
-    do {
-        let keys: [CNKeyDescriptor] = fetchKeys
-        let c = try store.unifiedContact(withIdentifier: id, keysToFetch: keys).mutableCopy() as! CNMutableContact
+    func change(_ c: CNMutableContact) {
         if let v = ch["first_name"] as? String { c.givenName = v }
         if let v = ch["last_name"] as? String { c.familyName = v }
         if let v = ch["org"] as? String { c.organizationName = v }
@@ -441,9 +498,66 @@ func editContact(_ id: String, _ ch: J) -> (Bool, String) {
             let old = c.emailAddresses.map(\.label)
             c.emailAddresses = es.enumerated().map { i, e in CNLabeledValue(label: i < old.count ? old[i] : CNLabelHome, value: e as NSString) }
         }
-        let r = CNSaveRequest(); r.update(c); try store.execute(r)
-        return (true, "")
-    } catch { return (false, error.localizedDescription) }
+    }
+    var errors: [NSError] = []
+    for unified in [false, true] where ENV["TRIAGE_FORCE_SCRIPT_EDIT"] == nil {
+        do {
+            var found: CNContact?
+            if unified { found = try store.unifiedContact(withIdentifier: id, keysToFetch: fetchKeys) }
+            else {
+                let req = CNContactFetchRequest(keysToFetch: fetchKeys); req.unifyResults = false
+                req.predicate = CNContact.predicateForContacts(withIdentifiers: [id])
+                try store.enumerateContacts(with: req) { c, stop in found = c; stop.pointee = true }
+            }
+            guard let f = found else { return (false, "This contact isn't in Contacts anymore.") }
+            let c = f.mutableCopy() as! CNMutableContact
+            change(c)
+            let r = CNSaveRequest(); r.update(c); try store.execute(r)
+            return (true, "")
+        } catch { errors.append(error as NSError) }
+    }
+    // Some records trip a bug in the Contacts database (error 134092) that the Contacts app itself works around,
+    // so ask the Contacts app to make the change (macOS asks once to let Contacts Triage control Contacts).
+    if errors.isEmpty || errors.contains(where: { $0.code == 134092 }) {
+        let r = editViaContactsApp(id, ch)
+        if r.0 { return (true, "") }
+        if r.2 == NOT_ALLOWED { return (false, "Contacts wouldn't save this card directly, and Contacts Triage isn't allowed to ask the Contacts app (System Settings › Privacy & Security › Automation). You can edit it in the Contacts app.") }
+        errors.append(NSError(domain: "AppleScript", code: r.2, userInfo: [NSLocalizedDescriptionKey: r.1]))
+    }
+    let account = (try? store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).first?.name) ?? nil
+    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let detail = errors.map { e -> String in
+        let u = e.userInfo[NSUnderlyingErrorKey] as? NSError
+        return "\(e.domain) \(e.code)" + (u.map { " (underlying \($0.domain) \($0.code))" } ?? "") + " \(e.userInfo)"
+    }.joined(separator: " | ")
+    let line = "\(f.string(from: Date())) edit \(id) account=\(account ?? "?") fields=\(ch.keys.sorted()) \(detail)\n"
+    if let h = FileHandle(forWritingAtPath: path("errors.log")) { h.seekToEndOfFile(); h.write(Data(line.utf8)); h.closeFile() } else { writeAtomic(Data(line.utf8), path("errors.log")) }
+    let code = errors.last.map { "\($0.code)" } ?? "?"
+    if errors.contains(where: { $0.code == 134092 }) {
+        return (false, "Contacts couldn't save this card because its entry in the Contacts database is damaged (error 134092). Try editing it in the Contacts app.")
+    }
+    return (false, "Contacts wouldn't save changes to this card\(account.map { " (in your \($0) account)" } ?? "") (error \(code)). You can edit it in the Contacts app.")
+}
+
+/// The same edit through the Contacts app (AppleScript), like triage.py does. Values are quoted, never pasted raw.
+func editViaContactsApp(_ id: String, _ ch: J) -> (Bool, String, Int) {
+    var l = ["tell application \"Contacts\"", "set p to person id \(appleScriptString(id))"]
+    for (k, prop) in [("first_name", "first name"), ("last_name", "last name"), ("org", "organization")] {
+        if let v = ch[k] as? String { l.append("set \(prop) of p to \(appleScriptString(v))") }
+    }
+    for (k, cls, def) in [("phones", "phone", "mobile"), ("emails", "email", "home")] {
+        guard let vs = ch[k] as? [String] else { continue }
+        l += ["set old to label of every \(cls) of p", "delete every \(cls) of p"]
+        for (i, v) in vs.enumerated() {
+            l += ["if (count of old) >= \(i + 1) then", "set l to item \(i + 1) of old", "else", "set l to \"\(def)\"", "end if",
+                  "make new \(cls) at end of \(cls)s of p with properties {label:l, value:\(appleScriptString(v))}"]
+        }
+    }
+    l += ["save", "end tell"]
+    var err: NSDictionary?, ok = false
+    let run = { ok = NSAppleScript(source: l.joined(separator: "\n"))?.executeAndReturnError(&err) != nil }
+    if Thread.isMainThread { run() } else { DispatchQueue.main.sync(execute: run) }
+    return (ok, err?[NSAppleScript.errorMessage] as? String ?? "", err?[NSAppleScript.errorNumber] as? Int ?? 0)
 }
 
 func updateCard(_ c: inout J, _ ch: J) {
@@ -506,6 +620,16 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         case ("GET", "/api/dry-run"):
             let pl = makePlan()
             return (Data((planText(pl) + "\nDRY RUN: nothing was sent or deleted. Press Apply to do it.").utf8), "text/plain", 200)
+        case ("GET", "/api/progress"):
+            progressLock.lock(); defer { progressLock.unlock() }
+            return (json(["running": applying, "text": progressText]), "application/json", 200)
+        case ("POST", "/api/cancel"):
+            progressLock.lock(); cancelApply = true; progressLock.unlock()
+            return (json(["ok": true]), "application/json", 200)
+        case ("POST", "/api/open-settings"):
+            let pane = ["fda": "Privacy_AllFiles", "contacts": "Privacy_Contacts", "automation": "Privacy_Automation"][b["pane"] as? String ?? ""] ?? "Privacy_AllFiles"
+            DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) }
+            return (json(["ok": true]), "application/json", 200)
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
             return (Data(applyPlan(window: window).utf8), "text/plain", 200)
@@ -540,19 +664,37 @@ final class Scheme: NSObject, WKURLSchemeHandler {
 
 // MARK: - app
 
+/// Lets the menu bar handle ⌘= / ⌘- / ⌘0 / ⌘Z / ⌘F before the web page sees the keystroke.
+final class WebView: WKWebView {
+    override func performKeyEquivalent(with e: NSEvent) -> Bool {
+        if NSApp.mainMenu?.performKeyEquivalent(with: e) == true { return true }
+        return super.performKeyEquivalent(with: e)
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
+    var web: WKWebView!
     let scheme = Scheme()
+    @objc func zoomIn(_ s: Any?) { setZoom(web.pageZoom * 1.15) }
+    @objc func zoomOut(_ s: Any?) { setZoom(web.pageZoom / 1.15) }
+    @objc func actualSize(_ s: Any?) { setZoom(1) }
+    func setZoom(_ z: CGFloat) { web.pageZoom = min(3, max(0.5, z)); UserDefaults.standard.set(Double(web.pageZoom), forKey: "zoom") }
+    @objc func find(_ s: Any?) { web.evaluateJavaScript("window.appFind && appFind()") }
+    @objc func undoAction(_ s: Any?) { web.evaluateJavaScript("window.appUndo && appUndo()") }
+    @objc func help(_ s: Any?) { NSWorkspace.shared.open(URL(string: "https://koerschner.com/contacts-triage/")!) }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMenu()
         try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
         let cfg = WKWebViewConfiguration()
         cfg.setURLSchemeHandler(scheme, forURLScheme: "triage")
-        let web = WKWebView(frame: .zero, configuration: cfg)
+        let web = WebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = self; web.uiDelegate = self
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Contacts Triage"; window.contentView = web; window.center(); window.setFrameAutosaveName("main")
+        window.contentMinSize = NSSize(width: 520, height: 520); window.tabbingMode = .disallowed
+        self.web = web; web.pageZoom = CGFloat(UserDefaults.standard.double(forKey: "zoom").nonZero ?? 1)
         scheme.window = window
         NSApp.activate(ignoringOtherApps: true)
         web.load(URLRequest(url: URL(string: "triage://app/")!))   // the page waits for the scan
@@ -563,7 +705,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     let cards = try scan()
-                    let out: J = ["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "cards": cards]
+                    let out: J = ["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards]
                     writeAtomic(json(out), path("cards.json"))
                 } catch { scanError = "Couldn't read Contacts: \(error.localizedDescription)" }
                 scanned.signal()
@@ -573,11 +715,10 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     }
 
     func requestContacts(_ done: @escaping (Bool) -> Void) {
-        switch CNContactStore.authorizationStatus(for: .contacts) {
-        case .authorized: done(true)
-        case .notDetermined: store.requestAccess(for: .contacts) { ok, _ in DispatchQueue.main.async { done(ok) } }
-        default: done(false)
-        }
+        let st = CNContactStore.authorizationStatus(for: .contacts)
+        if st == .authorized || st.rawValue == 4 { done(true) }   // 4 = limited access, where the system offers it
+        else if st == .notDetermined { store.requestAccess(for: .contacts) { ok, _ in DispatchQueue.main.async { done(ok) } } }
+        else { done(false) }
     }
 
     func denied() {
@@ -620,34 +761,114 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "About Contacts Triage", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide Contacts Triage", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Contacts Triage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
+        let fileItem = NSMenuItem(); main.addItem(fileItem)
+        let file = NSMenu(title: "File")
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        fileItem.submenu = file
         let editItem = NSMenuItem(); main.addItem(editItem)
         let edit = NSMenu(title: "Edit")
-        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Undo", action: #selector(undoAction(_:)), keyEquivalent: "z").target = self
         edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
         edit.addItem(.separator())
         edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Find…", action: #selector(find(_:)), keyEquivalent: "f").target = self
         editItem.submenu = edit
+        let viewItem = NSMenuItem(); main.addItem(viewItem)
+        let view = NSMenu(title: "View")
+        view.addItem(withTitle: "Actual Size", action: #selector(actualSize(_:)), keyEquivalent: "0").target = self
+        view.addItem(withTitle: "Zoom In", action: #selector(zoomIn(_:)), keyEquivalent: "=").target = self
+        let zi2 = view.addItem(withTitle: "Zoom In", action: #selector(zoomIn(_:)), keyEquivalent: "+"); zi2.target = self; zi2.isHidden = true; zi2.allowsKeyEquivalentWhenHidden = true
+        view.addItem(withTitle: "Zoom Out", action: #selector(zoomOut(_:)), keyEquivalent: "-").target = self
+        view.addItem(.separator())
+        view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f").keyEquivalentModifierMask = [.command, .control]
+        viewItem.submenu = view
+        let winItem = NSMenuItem(); main.addItem(winItem)
+        let win = NSMenu(title: "Window")
+        win.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        winItem.submenu = win; NSApp.windowsMenu = win
+        let helpItem = NSMenuItem(); main.addItem(helpItem)
+        let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(withTitle: "Contacts Triage Help", action: #selector(help(_:)), keyEquivalent: "?").target = self
+        helpItem.submenu = helpMenu; NSApp.helpMenu = helpMenu
         NSApp.mainMenu = main
     }
 }
 
 // `ContactsTriage --scan` (from Terminal): scan, print the counts like triage.py, write cards.json, and exit. Used by tests.
+if CommandLine.arguments.contains("--version") {
+    print("Contacts Triage", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"); exit(0)
+}
+// `ContactsTriage --self-test` (from Terminal): adds a throwaway contact, edits it and deletes it with the app's own code.
+if CommandLine.arguments.contains("--self-test") {
+    try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
+    let n = CNMutableContact(); n.givenName = "zz self-test"; n.familyName = "contacts triage"
+    n.phoneNumbers = [CNLabeledValue(label: CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: "+1 408 555 0100"))]
+    let add = CNSaveRequest(); add.add(n, toContainerWithIdentifier: nil)
+    do { try store.execute(add) } catch { print("FAIL add:", error); exit(1) }
+    var failed = false
+    func check(_ name: String, _ r: (Bool, String)) { print(r.0 ? "ok  " : "FAIL", name, r.1); if !r.0 { failed = true } }
+    check("edit names", editContact(n.identifier, ["first_name": "Zz Self-Test", "last_name": "Contacts Triage"]))
+    check("edit phones and emails", editContact(n.identifier, ["phones": ["+1-408-555-0101", "+1 408 555 0102"], "emails": ["zz@example.com"], "org": ""]))
+    let back = try? store.unifiedContact(withIdentifier: n.identifier, keysToFetch: fetchKeys)
+    check("saved values read back", (back?.givenName == "Zz Self-Test" && back?.phoneNumbers.count == 2 && back?.emailAddresses.first?.value == "zz@example.com", ""))
+    check("missing contact explains", { let r = editContact("NOPE:ABPerson", ["first_name": "x"]); return (!r.0 && r.1.contains("isn't in Contacts"), r.1) }())
+    if ENV["TRIAGE_FAKE_SEND"] != nil && ENV["TRIAGE_AUTO_CONFIRM"] != nil {
+        // Apply, with simulated sending: a text, the same person queued again, a stop mid-batch, then a real delete of this contact.
+        func card(_ id: String, _ name: String, _ h: String) -> J { ["id": id, "name": name, "phones": [["number": h, "label": "mobile"]], "emails": [], "to": ["handle": h, "service": "auto"]] }
+        let me = card(n.identifier, "Zz Self-Test", "+14085550101")
+        let others = (1...3).map { card("FAKE\($0):ABPerson", "Fake \($0)", "+1408555011\($0)") }
+        writeAtomic(json(["cards": [me] + others]), path("cards.json"))
+        func queue(_ id: String, _ a: String) { var d = loadDec(); d[id] = ["action": a, "name": "x", "message": "hello", "ts": Date().timeIntervalSince1970]; saveDec(d) }
+        queue(n.identifier, "message")
+        var out = applyPlan(window: nil)
+        check("apply sends", (out.contains("ok   send Zz Self-Test"), ""))
+        check("sent text becomes a keep", ((loadDec()[n.identifier] as? J)?["action"] as? String == "keep", ""))
+        queue(n.identifier, "message"); out = applyPlan(window: nil)
+        check("queued again sends again", (out.contains("SEND 1 messages") && out.contains("ok   send Zz Self-Test"), ""))
+        setenv("TRIAGE_FAKE_DELAY", "0.5", 1)
+        for o in others { queue(o["id"] as! String, "message") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) { progressLock.lock(); cancelApply = true; progressLock.unlock() }
+        out = applyPlan(window: nil)
+        check("stop mid-batch", (out.contains("Stopped. ") && out.contains("not done yet"), out.components(separatedBy: "\n").filter { $0.hasPrefix("ok") || $0.hasPrefix("Stopped") }.joined(separator: " / ")))
+        out = applyPlan(window: nil)
+        check("apply again finishes the rest", (out.contains("Done.") && !out.contains("Stopped"), ""))
+        setenv("TRIAGE_FAKE_DELAY", "0", 1)
+        setenv("TRIAGE_FAKE_SEND", "fail", 1); queue(n.identifier, "message"); out = applyPlan(window: nil)
+        check("no iMessage or SMS account explains", (out.contains("FAIL send Zz Self-Test Messages has no iMessage or SMS account"), ""))
+        check("failed text stays queued", ((loadDec()[n.identifier] as? J)?["action"] as? String == "message", ""))
+        setenv("TRIAGE_FAKE_SEND", "deny", 1); out = applyPlan(window: nil)
+        check("not allowed to control Messages explains", (out.contains("isn't allowed to control Messages") && out.contains("Automation"), ""))
+        setenv("TRIAGE_FAKE_SEND", "ok", 1)
+        queue(n.identifier, "delete"); out = applyPlan(window: nil)
+        check("apply deletes (with backup)", (out.contains("ok   delete Zz Self-Test") && out.contains("Backup of every contact"), ""))
+        check("deleted card leaves the list", (!((loadCards()["cards"] as? [J]) ?? []).contains { $0["id"] as? String == n.identifier }, ""))
+    } else { check("delete", deleteContact(n.identifier)) }
+    exit(failed ? 1 : 0)
+}
 if CommandLine.arguments.contains("--scan") {
     try? fm.createDirectory(atPath: STATE, withIntermediateDirectories: true)
     do {
         let cards = try scan()
-        writeAtomic(json(["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "cards": cards]), path("cards.json"))
+        writeAtomic(json(["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards]), path("cards.json"))
         let n = { (k: String) in cards.filter { $0["cls"] as? String == k }.count }
         print("\(cards.count) contacts: \(n("live")) live, \(n("warm")) warm, \(n("stale")) stale, \(n("dead")) dead\(historyAvailable ? "" : " (no message history)")")
         print(planText(makePlan()), terminator: "")
         exit(0)
     } catch { print("Couldn't read Contacts: \(error)"); exit(1) }
 }
+
+extension Double { var nonZero: Double? { self == 0 ? nil : self } }
 
 let app = NSApplication.shared
 let delegate = App()

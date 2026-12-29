@@ -1,0 +1,98 @@
+// Headless WebKit (the engine inside the Mac app) against mock_app.py. Needs Playwright with its WebKit:
+//   PLAYWRIGHT_FROM=<folder whose node_modules has playwright> node tests/ui/ui_test.mjs
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const { webkit } = createRequire(join(process.env.PLAYWRIGHT_FROM || process.cwd(), "noop.js"))("playwright");
+const shots = process.env.SHOTS;   // optional folder for screenshots
+let port = 4400;
+const procs = []; process.on("exit", () => procs.forEach((p) => p.kill()));
+async function app(mode) {
+  const p = ++port, proc = spawn("python3", [join(here, "mock_app.py"), String(p), mode], { stdio: "inherit" }); procs.push(proc);
+  for (let i = 0; i < 50; i++) { try { await fetch(`http://127.0.0.1:${p}/`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+  return { url: `http://127.0.0.1:${p}/`, stop: () => proc.kill() };
+}
+const browser = await webkit.launch();
+async function page(mode, opts = {}) {
+  const a = await app(mode), ctx = await browser.newContext({ viewport: { width: 1100, height: 800 }, ...opts }), pg = await ctx.newPage();
+  const errors = []; pg.on("pageerror", (e) => errors.push(String(e)));
+  await pg.goto(a.url);
+  return { pg, errors, done: async () => { await ctx.close(); a.stop(); } };
+}
+const ok = (name) => console.log("ok  ", name);
+
+{ // normal: swipe with keys, undo, review, apply with progress and stop; dark and light
+  for (const scheme of ["dark", "light"]) {
+    const { pg, errors, done } = await page("normal", { colorScheme: scheme });
+    await pg.waitForSelector("#nm");
+    const bg = await pg.evaluate(() => getComputedStyle(document.body).backgroundColor);
+    assert.equal(bg, scheme === "dark" ? "rgb(11, 11, 12)" : "rgb(251, 251, 250)", "follows " + scheme + " mode");
+    if (shots) await pg.screenshot({ path: `${shots}/card-${scheme}.png` });
+    if (scheme === "light") { await done(); ok("light mode"); continue; }
+    assert.equal(await pg.textContent("#nm"), "Person 00000");
+    await pg.keyboard.press("d"); await pg.waitForTimeout(250);
+    assert.equal(await pg.textContent("#nm"), "Person 00001");
+    await pg.keyboard.press("ArrowRight"); await pg.waitForTimeout(250);
+    assert.equal(await pg.textContent("#nm"), "Person 00002");
+    await pg.keyboard.press("d"); await pg.waitForTimeout(250);
+    await pg.keyboard.press("k"); await pg.waitForTimeout(250);
+    assert.match(await pg.textContent("#tally"), /0 text · 1 keep · 2 delete/);
+    await pg.evaluate(() => appUndo()); await pg.waitForTimeout(300);   // what Edit › Undo (⌘Z) calls
+    assert.match(await pg.textContent("#tally"), /0 text · 0 keep · 2 delete/, "undo removes the last decision");
+    await pg.evaluate(() => appFind());   // what Edit › Find (⌘F) calls
+    await pg.keyboard.type("00017"); await pg.waitForTimeout(150);
+    assert.equal(await pg.textContent("#nm"), "Person 00017", "find jumps to the match");
+    await pg.keyboard.type("x"); await pg.waitForTimeout(150);
+    assert.match(await pg.textContent("#card"), /No match/);
+    await pg.keyboard.press("Escape"); await pg.waitForTimeout(150);
+    assert.match(await pg.textContent("#count"), /of 30/, "Escape clears the search");
+    await pg.keyboard.press("r");
+    await pg.click('[data-t="delete"]');
+    assert.equal(await pg.locator("#rows .row").count(), 2);
+    assert.ok(await pg.isVisible("#applybtn"), "Apply shows in the app");
+    await pg.click("#applybtn");
+    await pg.waitForSelector("#cancelbtn", { state: "visible" });
+    assert.match(await pg.textContent("#dry"), /Working 1 of 2/, "progress shows while applying");
+    await pg.click("#cancelbtn");
+    await pg.waitForFunction(() => /Stopped/.test(document.querySelector("#dry").textContent), null, { timeout: 5000 });
+    assert.ok(!(await pg.isVisible("#cancelbtn")), "stop button hides when done");
+    assert.ok(await pg.getAttribute("#card", "aria-live"), "card is announced to VoiceOver");
+    assert.equal(await pg.getAttribute('[data-b="prev"]', "aria-label"), "Previous contact");
+    assert.deepEqual(errors, []);
+    await done(); ok("dark mode, keys, undo, review, apply progress and stop, labels");
+  }
+}
+{ const { pg, errors, done } = await page("nohistory");
+  await pg.waitForSelector("#nm");
+  assert.match(await pg.textContent(".banner"), /Message history is off/);
+  assert.equal(await pg.locator('.chip[data-f="dead"]').count(), 0, "no fake 'dead' bucket without history");
+  assert.equal(await pg.locator(".status .cls").count(), 0);
+  assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/nohistory.png` });
+  await done(); ok("no Full Disk Access: banner, no fake dead"); }
+{ const { pg, errors, done } = await page("empty");
+  await pg.waitForFunction(() => /No contacts/.test(document.body.textContent));
+  assert.ok(!(await pg.isVisible("footer")), "no swipe buttons with nothing to swipe");
+  assert.deepEqual(errors, []); await done(); ok("empty contacts"); }
+{ const { pg, errors, done } = await page("error");
+  await pg.waitForFunction(() => /Something went wrong/.test(document.body.textContent));
+  assert.match(await pg.textContent("#card"), /test error/);
+  assert.deepEqual(errors, []); await done(); ok("error state"); }
+{ const t0 = Date.now(), { pg, errors, done } = await page("huge");
+  await pg.waitForSelector("#nm"); const load = Date.now() - t0;
+  const t1 = Date.now(); for (let i = 0; i < 20; i++) { await pg.keyboard.press("k"); await pg.waitForTimeout(130); }
+  const per = (Date.now() - t1) / 20;
+  assert.ok(load < 8000, `20k contacts load in ${load} ms`); assert.ok(per < 400, `${per} ms per swipe`);
+  assert.match(await pg.textContent("#count"), /of 20000/);
+  assert.deepEqual(errors, []); await done(); ok(`20,000 contacts: first card ${load} ms, ${Math.round(per)} ms per swipe`); }
+{ const { pg, done } = await page("normal", { deviceScaleFactor: 2 });
+  await pg.waitForSelector("#nm");
+  await pg.evaluate(() => { document.body.style.zoom = "2"; });   // what View › Zoom In does, at 200%
+  const overflow = await pg.evaluate(() => document.querySelector("#card").scrollWidth > document.querySelector("main").clientWidth + 2);
+  assert.ok(!overflow, "card fits at 200% zoom"); if (shots) await pg.screenshot({ path: `${shots}/zoom200.png` });
+  await done(); ok("200% zoom fits"); }
+await browser.close();
+process.exit(0);

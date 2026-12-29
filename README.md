@@ -24,7 +24,11 @@ Claude Opus, assisting Nathan:
 >
 > **Without Homebrew:** download `triage.py` and `index.html` into one folder and run `python3 triage.py`. It needs only the Python standard library (3.9 or newer). On a Mac without Apple's Command Line Tools, the first `python3` asks to install them.
 >
-> **Tests:** `python3 -m unittest discover -s tests -v` builds a fake Contacts and Messages library with made-up people and runs the app against it.
+> **Tests:**
+>
+> - `python3 -m unittest discover -s tests -v` runs the Python version against a fake Contacts and Messages library. If `mac/build/` has the app, it also runs the app's `--scan` and `--self-test`. The self-test adds, edits and deletes one throwaway contact, and runs Apply with simulated sending.
+> - `PLAYWRIGHT_FROM=<folder with playwright> node tests/ui/ui_test.mjs` drives the page in headless WebKit against a mock of the app (`tests/ui/mock_app.py`). It covers light and dark mode, keys, Find, undo, Apply progress and Stop, the no-history banner, empty, error, 20,000 contacts and 200% zoom.
+> - The "Intel check" GitHub workflow runs a shipped DMG on an Intel Mac.
 >
 > ## Keys
 >
