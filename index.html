@@ -214,6 +214,15 @@ function header() {
   $('#tally').textContent = `${v.filter(d=>d.action==='message').length} text · ${v.filter(d=>d.action==='keep').length} keep · ${v.filter(d=>d.action==='delete').length} delete`;
   $('#rvbtn').textContent = document.body.classList.contains('rv') ? 'Back to cards' : 'Review';
 }
+// Open the existing conversation in its own app, to read the last messages in context. Uses the handle of the last
+// iMessage/SMS thread, else the number a text would go to; WhatsApp only when there is a WhatsApp thread.
+function msgLinks(c) {
+  const t = c.threads || {}, h = (t.im && t.im.handle) || (c.to && c.to.handle) || '';
+  let out = h ? `<a href="${h.includes('@') ? 'imessage:' + encodeURIComponent(h) : 'sms:' + h.replace(/[^\d+]/g, '')}">open in Messages</a> · ` : '';
+  const wa = t.wa && (t.wa.handle || '').split('@')[0].replace(/\D/g, '');
+  if (wa) out += `<a href="https://wa.me/${wa}">open in WhatsApp</a> · `;
+  return out;
+}
 function render() {
   editing = false; $('footer').style.display = '';
   const c = cur === '__done' ? null : current(), el = $('#card');
@@ -263,7 +272,7 @@ function render() {
       ${c.note ? `<br>Note: ${esc(c.note)}` : ''}${(c.addresses||[]).length ? `<br>${esc(c.addresses.join(' / '))}` : ''}${c.birthday ? `<br>Birthday ${c.birthday}` : ''}
       ${(c.related||[]).length ? `<br>${esc(c.related.join(', '))}` : ''}
       ${(c.dup||[]).length ? `<br><span class="flag">Same number or email as: ${esc(c.dup.join(', '))}</span>` : ''}
-      <br>${(c.channels||[]).length ? esc(c.channels.join(' · ')) + ' · ' : ''}${STATIC ? '' : `<button class="lnk" data-edit="1">edit</button> · <a href="addressbook://${esc(c.id)}">open in Contacts</a> · `}<a href="${fb}" target="_blank" rel="noreferrer">Facebook</a> · <a href="https://www.google.com/search?q=${q}" target="_blank" rel="noreferrer">Google</a>${sendNow}</div>
+      <br>${(c.channels||[]).length ? esc(c.channels.join(' · ')) + ' · ' : ''}${STATIC ? '' : `<button class="lnk" data-edit="1">edit</button> · <a href="addressbook://${esc(c.id)}">open in Contacts</a> · ${msgLinks(c)}`}<a href="${fb}" target="_blank" rel="noreferrer">Facebook</a> · <a href="https://www.google.com/search?q=${q}" target="_blank" rel="noreferrer">Google</a>${sendNow}</div>
     <div id="more" class="${open ? '' : 'closed'}">${more}</div>`;
 }
 function editForm() {

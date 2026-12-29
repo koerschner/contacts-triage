@@ -34,6 +34,7 @@ const ok = (name) => console.log("ok  ", name);
     if (shots) await pg.screenshot({ path: `${shots}/card-${scheme}.png` });
     if (scheme === "light") { await done(); ok("light mode"); continue; }
     assert.equal(await pg.textContent("#nm"), "Person 00000");
+    assert.equal(await pg.getAttribute('a:text("open in Messages")', "href"), "sms:+14085550000", "open in Messages uses the number");
     await pg.keyboard.press("d"); await pg.waitForTimeout(250);
     assert.equal(await pg.textContent("#nm"), "Person 00001");
     await pg.keyboard.press("ArrowRight"); await pg.waitForTimeout(250);
