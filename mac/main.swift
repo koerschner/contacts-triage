@@ -1022,6 +1022,9 @@ final class Scheme: NSObject, WKURLSchemeHandler {
 
 /// Lets the menu bar handle ⌘= / ⌘- / ⌘0 / ⌘Z / ⌘F before the web page sees the keystroke.
 final class WebView: WKWebView {
+    /// A click on a button while the window is in the background presses it, instead of only bringing the window forward
+    /// (Nathan's Send press at 17:34 only activated the window). Send, Delete and Merge all still ask before doing anything.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
         if NSApp.mainMenu?.performKeyEquivalent(with: e) == true { return true }
         return super.performKeyEquivalent(with: e)
