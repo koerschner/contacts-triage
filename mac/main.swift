@@ -749,7 +749,8 @@ func ownHandle() -> String? {
     return nil
 }
 
-/// "Send me a test": one text to the user's own address through the same path as the real send. Changes no decision.
+/// `ContactsTriage --send-test` (from Terminal, for verifying the send path): one text to the user's own address through the
+/// same path as the real send. Changes no decision. Not in the interface.
 func sendTest() -> String {
     guard let me = ownHandle() else { return "Couldn't find your own number or email in Messages or on your card in Contacts." }
     let perm = messagesPermission(ask: true)
@@ -762,22 +763,25 @@ func sendTest() -> String {
 }
 
 let progressLock = NSLock()
-var applying = false, cancelApply = false, progressText = ""
-func setProgress(_ t: String) { progressLock.lock(); progressText = t; progressLock.unlock() }
+var applying = false, cancelApply = false, progressText = "", progressDone = 0, progressTotal = 0
+var lastApplyLog = ""   // one line per contact, for the macOS log and the self-test (the screen shows only counts)
+func setProgress(_ t: String, _ done: Int = 0, _ total: Int = 0) { progressLock.lock(); progressText = t; progressDone = done; progressTotal = total; progressLock.unlock() }
 
 /// Sends the queued texts (what = "send") or deletes the contacts marked delete (what = "delete"). Runs off the main thread.
 /// Asks once in a native dialog with the exact count; works one item at a time so "Stop" takes effect after the current one.
 func applyPlan(_ what: String) -> String {
     progressLock.lock()
     if applying { progressLock.unlock(); return "Already working. Wait for it to finish." }
-    applying = true; cancelApply = false; progressText = ""
+    applying = true; cancelApply = false; progressText = ""; progressDone = 0; progressTotal = 0; lastApplyLog = ""
     progressLock.unlock()
     defer { progressLock.lock(); applying = false; progressLock.unlock() }
     let p = makePlan(), sending = what == "send"
     let n = sending ? p.sends.count : p.deletes.count
     var o = ""
-    if sending { for c in p.noNumber { markDone(c["id"] as! String, "failed \(now()): no phone number"); o += "FAIL \(c["name"] as! String) no phone number\n" } }
-    if n == 0 { return o + (sending ? "No texts left to send." : "No contacts left to delete.") }
+    var noNumber = 0
+    if sending { for c in p.noNumber { markDone(c["id"] as! String, "failed \(now()): no phone number"); o += "FAIL \(c["name"] as! String) no phone number\n"; noNumber += 1 } }
+    if n == 0 { lastApplyLog = o; return (noNumber > 0 ? "\(noNumber) couldn't be texted: no phone number.\n" : "") + (sending ? "No texts left to send." : "No contacts left to delete.") }
+    var savedTo = ""
     var go = ENV["TRIAGE_AUTO_CONFIRM"] != nil && ENV["TRIAGE_FAKE_SEND"] != nil   // tests only: never with real sending
     if !go { DispatchQueue.main.sync {
         let a = NSAlert(); a.alertStyle = .warning
@@ -802,19 +806,23 @@ func applyPlan(_ what: String) -> String {
             let saved = Set(readCSV(f).filter { $0["Status"] == "to delete" }.compactMap { $0["Contact ID"] })
             let missing = p.deletes.filter { !saved.contains($0["id"] as! String) }
             if !missing.isEmpty { return "\(missing.count) contact\(missing.count == 1 ? "" : "s") didn't make it into \((f as NSString).lastPathComponent), so nothing was deleted." }
-            o += "Saved \(c) contacts to \((f as NSString).lastPathComponent).\n"
+            o += "Saved \(c) contacts to \((f as NSString).lastPathComponent).\n"; savedTo = (f as NSString).lastPathComponent
         } catch { return "Couldn't save \((DELETES_CSV as NSString).lastPathComponent), so nothing was deleted: \(error.localizedDescription)" }
     }
+    var okCount = 0, failReasons = [String: Int]()
     func record(_ c: J, _ ok: Bool, _ doneText: String, _ detail: String, deleted: Bool = false) {
+        if ok { okCount += 1 } else { failReasons[detail.isEmpty ? "unknown error" : detail, default: 0] += 1 }
         markDone(c["id"] as! String, doneText, deleted: deleted)
         o += (ok ? "ok   " : "FAIL ") + (c["name"] as! String) + " " + detail + "\n"
     }
     func stopped() -> Bool { progressLock.lock(); defer { progressLock.unlock() }; return cancelApply }
     var notDone = 0, blocked = false
+    let batchStart = Date()
+    var sentTo = [String: J]()   // phone digits or email -> card, to match Messages' delivery results afterwards
     if sending {
         for (i, (c, m)) in p.sends.enumerated() {
             if stopped() || blocked { notDone += 1; continue }
-            setProgress(o + "Sending \(i + 1) of \(n)…")
+            setProgress("Sending \(i + 1) of \(n)", i, n)
             let to = c["to"] as! J, h = to["handle"] as! String
             let first = (c["first_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (c["name"] as? String ?? "").split(separator: " ").first.map(String.init) ?? ""
             let m = m.range(of: "{first name}", options: .caseInsensitive) == nil ? m   // a leftover placeholder is never sent as is
@@ -825,26 +833,50 @@ func applyPlan(_ what: String) -> String {
             }
             if res.2 == NOT_ALLOWED {
                 blocked = true; notDone += 1
-                o += MESSAGES_NOT_ALLOWED + "\n"; openAutomationSettings()
+                o += MESSAGES_NOT_ALLOWED + "\n"; openAutomationSettings(); failReasons[MESSAGES_NOT_ALLOWED, default: 0] += 0
                 continue
             }
             if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
                 res.1 = "Messages has no iMessage or SMS account (sign in to iMessage, or turn on Text Message Forwarding on your iPhone)"
             } else if !res.0 { res.1 = errs.joined(separator: "; ") }
             record(c, res.0, res.0 ? "sent \(now()) \(res.1)" : "failed \(now()): \(res.1)", res.1)
+            if res.0 { sentTo[h.contains("@") ? h.lowercased() : nphone(h)] = c }
             if ENV["TRIAGE_FAKE_SEND"] == nil { Thread.sleep(forTimeInterval: 1.5) }
         }
     } else {
         for (i, c) in p.deletes.enumerated() {
             if stopped() { notDone += 1; continue }
-            setProgress(o + "Deleting \(i + 1) of \(n)…")
+            setProgress("Deleting \(i + 1) of \(n)", i, n)
             let r = deleteContact(c["id"] as! String), when = now()
             record(c, r.0, r.0 ? "deleted \(when)" : "failed \(when): \(r.1)", r.1, deleted: r.0)
             if r.0 { markDeletedInExport(c["id"] as! String, when) }
         }
     }
-    if stopped() && notDone > 0 { return o + "\nStopped. \(notDone) not done." }
-    return o + "\nDone."
+    // Messages accepts a text before it's delivered. A few seconds later, look in Messages for any text from this batch
+    // that failed (for example "Not Delivered" to a number without iMessage) and count it as not sent.
+    if sending && !sentTo.isEmpty, let db = try? DB(MESSAGES_DB) {
+        Thread.sleep(forTimeInterval: Double(ProcessInfo.processInfo.environment["TRIAGE_DELIVERY_WAIT"] ?? "") ?? 10)
+        let since = Int64((batchStart.timeIntervalSince1970 - APPLE - 5) * 1e9)
+        let rows = (try? db.rows("select h.id handle, m.error from message m join handle h on h.ROWID = m.handle_id where m.is_from_me = 1 and m.error != 0 and m.date >= \(since)")) ?? []
+        var undelivered = Set<String>()
+        for r in rows {
+            let hd = str(r["handle"]) ?? ""; let key = hd.contains("@") ? hd.lowercased() : nphone(hd)
+            guard let c = sentTo[key], undelivered.insert(c["id"] as! String).inserted else { continue }
+            markDone(c["id"] as! String, "failed \(now()): not delivered (Messages error \(num(r["error"]).map { Int($0) } ?? 0))")
+            o += "FAIL \(c["name"] as! String) not delivered\n"
+        }
+        if !undelivered.isEmpty { okCount -= undelivered.count; failReasons["not delivered by Messages (try them as SMS in Messages, or check the number)", default: 0] += undelivered.count }
+    }
+    lastApplyLog = o + (stopped() && notDone > 0 ? "\nStopped. \(notDone) not done." : "\nDone.")
+    o.split(separator: "\n").forEach { diag("\(what): \($0)") }
+    // The screen gets counts only: how many went, how many didn't and why (the names are in the decisions file).
+    var out = sending ? "Sent \(okCount) of \(n)." : "Deleted \(okCount) of \(n)\(savedTo.isEmpty ? "" : " (saved first to \(savedTo))")."
+    if blocked { out += "\n" + MESSAGES_NOT_ALLOWED }
+    if noNumber > 0 { failReasons["no phone number", default: 0] += noNumber }
+    let failed = failReasons.filter { $0.value > 0 }
+    if !failed.isEmpty { out += "\n" + failed.sorted { $0.value > $1.value }.map { "\($0.value) didn't \(sending ? "send" : "delete"): \($0.key)" }.joined(separator: "\n") }
+    if stopped() && notDone > 0 { out += "\nStopped. \(notDone) not done." }
+    return out
 }
 
 /// Saves the changed fields. Tries the exact stored record first, then the linked (unified) card, because Contacts can refuse
@@ -985,10 +1017,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             return (Data((planText(makePlan()) + "\nNothing has been sent or deleted.").utf8), "text/plain", 200)
         case ("GET", "/api/progress"):
             progressLock.lock(); defer { progressLock.unlock() }
-            return (json(["running": applying, "text": progressText]), "application/json", 200)
-        case ("POST", "/api/cancel"):
-            progressLock.lock(); cancelApply = true; progressLock.unlock()
-            return (json(["ok": true]), "application/json", 200)
+            return (json(["running": applying, "text": progressText, "done": progressDone, "total": progressTotal]), "application/json", 200)
         case ("POST", "/api/open-settings"):
             let pane = ["fda": "Privacy_AllFiles", "contacts": "Privacy_Contacts", "automation": "Privacy_Automation"][b["pane"] as? String ?? ""] ?? "Privacy_AllFiles"
             DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)")!) }
@@ -1029,7 +1058,6 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
             let what = b["what"] as? String
-            if what == "test" { return (Data(sendTest().utf8), "text/plain", 200) }
             return (Data(applyPlan(what == "delete" ? "delete" : "send").utf8), "text/plain", 200)
         case ("POST", "/api/decision"):
             var d = loadDec()
@@ -1247,6 +1275,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
 }
 
 // `ContactsTriage --scan` (from Terminal): scan, print the counts and the decisions file, and exit. Used by tests.
+if CommandLine.arguments.contains("--send-test") { print(sendTest()); exit(0) }
 if CommandLine.arguments.contains("--version") {
     print("Contacts Triage", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"); exit(0)
 }
@@ -1279,23 +1308,23 @@ if CommandLine.arguments.contains("--self-test") {
         let row = readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }
         check("the decisions file is written as you go", (row?["Next step"] == "text" && row?["Message"] == "hello, \"friend\"\nsecond line" && row?["Phone"] == "+14085550101", "\(row ?? [:])"))
         check("the decisions file reads back (resume)", ((loadDec()[n.identifier] as? J)?["message"] as? String == "hello, \"friend\"\nsecond line", ""))
-        var out = applyPlan("send")
+        _ = applyPlan("send"); var out = lastApplyLog
         check("send messages", (out.contains("ok   Zz Self-Test"), out))
         check("sent is recorded in the decisions file", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("sent "), ""))
         check("a sent text isn't sent twice", (applyPlan("send").contains("No texts left"), ""))
-        queue(n.identifier, "message"); out = applyPlan("send")
+        queue(n.identifier, "message"); _ = applyPlan("send"); out = lastApplyLog
         check("queued again sends again", (out.contains("ok   Zz Self-Test"), ""))
         setenv("TRIAGE_FAKE_DELAY", "0.5", 1)
         for o in others { queue(o["id"] as! String, "message") }
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.7) { progressLock.lock(); cancelApply = true; progressLock.unlock() }
-        out = applyPlan("send")
+        _ = applyPlan("send"); out = lastApplyLog
         check("stop mid-batch", (out.contains("Stopped. ") && out.contains("not done."), out))
-        check("send again finishes the rest", (applyPlan("send").contains("Done.") , ""))
+        check("send again finishes the rest", (applyPlan("send").hasPrefix("Sent 1 of 1"), ""))
         setenv("TRIAGE_FAKE_DELAY", "0", 1)
-        setenv("TRIAGE_FAKE_SEND", "fail", 1); queue(n.identifier, "message"); out = applyPlan("send")
+        setenv("TRIAGE_FAKE_SEND", "fail", 1); queue(n.identifier, "message"); _ = applyPlan("send"); out = lastApplyLog
         check("no iMessage or SMS account explains", (out.contains("FAIL Zz Self-Test Messages has no iMessage or SMS account"), ""))
         check("a failure is recorded and stays queued", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("failed") && !makePlan().sends.isEmpty, ""))
-        setenv("TRIAGE_FAKE_SEND", "deny", 1); out = applyPlan("send")
+        setenv("TRIAGE_FAKE_SEND", "deny", 1); _ = applyPlan("send"); out = lastApplyLog
         check("not allowed to control Messages explains", (out.contains("isn't allowed to control Messages") && out.contains("Automation"), ""))
         setenv("TRIAGE_FAKE_SEND", "ok", 1)
         queue(n.identifier, "delete")
@@ -1304,11 +1333,20 @@ if CommandLine.arguments.contains("--self-test") {
             let r = readCSV(f).first { $0["Contact ID"] == n.identifier }
             check("export contacts to delete", (c == 1 && r?["Status"] == "to delete" && r?["First"] == "Zz Self-Test" && (r?["Emails"] ?? "").contains("zz@example.com"), "\(r ?? [:])"))
         } catch { check("export contacts to delete", (false, "\(error)")) }
-        out = applyPlan("delete")
+        _ = applyPlan("delete"); out = lastApplyLog
         check("delete contacts", (out.contains("ok   Zz Self-Test") && out.contains("Saved 1 contacts"), out))
         queue(others[0]["id"] as! String, "message", "Hi {first name}!")
-        let sentOut = applyPlan("send")
+        _ = applyPlan("send"); let sentOut = lastApplyLog
         check("a leftover {first name} is filled in before sending", (sentOut.contains("(simulated): Hi Fake!"), sentOut))
+        do {   // delivery check: a made-up Messages database where the text to Fake 2 failed
+            let fake = FILES + "/../deliv.db"; var h: OpaquePointer?; sqlite3_open(fake, &h)
+            let t = Int64((Date().timeIntervalSince1970 - APPLE + 1) * 1e9)
+            sqlite3_exec(h, "create table handle (ROWID integer primary key, id text); create table message (ROWID integer primary key, handle_id integer, is_from_me integer, error integer, date integer); insert into handle values (1, '+14085550112'); insert into message values (1, 1, 1, 22, \(t));", nil, nil, nil); sqlite3_close(h)
+            let keepDB = MESSAGES_DB; MESSAGES_DB = fake; setenv("TRIAGE_DELIVERY_WAIT", "0", 1)
+            queue(others[1]["id"] as! String, "message", "hi"); let sum = applyPlan("send")
+            MESSAGES_DB = keepDB
+            check("an undelivered text is counted and recorded as not sent", (sum.hasPrefix("Sent 0 of 1") && sum.contains("not delivered") && ((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").contains("not delivered (Messages error 22)"), sum))
+        }
         check("deleted contact stays in the export, marked deleted", ((readCSV(DELETES_CSV).first { $0["Contact ID"] == n.identifier }?["Status"] ?? "").hasPrefix("deleted "), ""))
         check("deleted is recorded in the decisions file", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("deleted "), ""))
         check("deleted card leaves the list", (!((loadCards()["cards"] as? [J]) ?? []).contains { $0["id"] as? String == n.identifier }, ""))
@@ -1423,7 +1461,8 @@ if CommandLine.arguments.contains("--self-test") {
             // a text for someone with no number is a failure, not a silent keep
             saveCards(["cards": [["id": "NONUM:ABPerson", "name": "Zz No Number", "phones": [], "emails": [], "to": NSNull()] as J]])
             var d2 = loadDec(); d2["NONUM:ABPerson"] = ["action": "message", "name": "Zz No Number", "message": "hi", "ts": Date().timeIntervalSince1970]; saveDec(d2)
-            let out2 = applyPlan("send")
+            let summary2 = applyPlan("send"); let out2 = lastApplyLog
+            check("a text with no number is counted as not sent", (summary2.contains("no phone number") && !summary2.contains("Zz No Number"), summary2))
             check("a text with no number is recorded as failed", (out2.contains("FAIL Zz No Number no phone number") && ((loadDec()["NONUM:ABPerson"] as? J)?["done"] as? String ?? "").contains("no phone number"), out2))
         } catch { check("decisions file cases", (false, "\(error)")) }
         // a delete that fails partway: recorded, the rest carry on
@@ -1431,9 +1470,10 @@ if CommandLine.arguments.contains("--self-test") {
             let a = mkPlain("Zz DelA"), b = mkPlain("Zz DelB")
             saveCards(["cards": [a, b].map { ["id": $0.0, "name": $0.1, "phones": [], "emails": []] as J }])
             var d = loadDec(); for (id, nm) in [a, b] { d[id] = ["action": "delete", "name": nm, "ts": Date().timeIntervalSince1970] }; saveDec(d)
-            setenv("TRIAGE_FAKE_DELETE", "fail", 1); let o = applyPlan("delete"); unsetenv("TRIAGE_FAKE_DELETE")
+            setenv("TRIAGE_FAKE_DELETE", "fail", 1); let summaryD = applyPlan("delete"); let o = lastApplyLog; unsetenv("TRIAGE_FAKE_DELETE")
+            check("the screen shows counts, not names", (summaryD.hasPrefix("Deleted 0 of 2") && summaryD.contains("2 didn't delete: simulated failure") && !summaryD.contains("Zz DelA"), summaryD))
             check("failed deletes are recorded and nothing is lost", (o.contains("FAIL Zz DelA") && o.contains("FAIL Zz DelB") && ((loadDec()[a.0] as? J)?["done"] as? String ?? "").hasPrefix("failed") && readCSV(DELETES_CSV).contains { $0["Contact ID"] == a.0 && $0["Status"] == "to delete" }, ""))
-            let o2 = applyPlan("delete")
+            _ = applyPlan("delete"); let o2 = lastApplyLog
             check("delete again finishes", (o2.contains("ok   Zz DelA") && o2.contains("ok   Zz DelB"), o2))
         }
     } else { check("delete", deleteContact(n.identifier)) }

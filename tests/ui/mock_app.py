@@ -16,7 +16,7 @@ cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name=
               to=dict(handle='+1408555%04d' % (i % 10000), service='auto'), last=None if MODE == 'nohistory' else dict(ts=now - i * 86400, channel='iMessage'),
               threads={}, calls=None) for i in range(N)]
 data = dict(generated='2026-12-29T00:00:00', message='Happy holidays, {first name}!', history=MODE != 'nohistory', cards=cards)
-dec, prog, lock = {}, dict(running=False, text='', cancel=False), threading.Lock()
+dec, prog, lock = {}, dict(running=False, text='', cancel=False, done=0, total=0), threading.Lock()
 groups = []
 if MODE == 'dups':   # two duplicate pairs: 0+1 (decisions agree), 2+3 (keep vs delete: a conflict)
     for a, b in ((0, 1), (2, 3)): cards[b]['phones'] = cards[a]['phones']; groups.append([cards[a]['id'], cards[b]['id']])
@@ -42,7 +42,7 @@ class H(BaseHTTPRequestHandler):
         if MODE == 'error': return self.out({'error': "Couldn't read Contacts: test error"}, code=500)
         if p == '/api/cards': return self.out(data)
         if p == '/api/decisions': return self.out(dec)
-        if p == '/api/progress': return self.out(dict(running=prog['running'], text=prog['text']))
+        if p == '/api/progress': return self.out(dict(running=prog['running'], text=prog['text'], done=prog.get('done', 0), total=prog.get('total', 0)))
         if p == '/api/merges': return self.out(proposals())
         if p == '/api/dry-run': return self.out('DRY RUN: %d decided' % len(dec), 'text/plain')
         self.out({'error': 'not found'}, code=404)
@@ -70,19 +70,17 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/cancel': prog['cancel'] = True; return self.out({'ok': True})
         if p in ('/api/open-settings', '/api/log'): return self.out({'ok': True})
         if p == '/api/export-deletes': return self.out('Saved %d contacts to delete in ~/Documents/Contacts Triage/contacts-to-delete.csv.' % sum(d['action'] == 'delete' for d in dec.values()), 'text/plain')
-        if p == '/api/apply' and b.get('what') == 'test': return self.out('Sent a test to you (+14085550000). Check Messages.', 'text/plain')
         if p == '/api/apply' and not [k for k, d in dec.items() if d['action'] == ('delete' if b.get('what') == 'delete' else 'message') and not d.get('done')]:
             return self.out('No texts left to send.' if b.get('what') != 'delete' else 'No contacts left to delete.', 'text/plain')
         if p == '/api/apply':
             want = 'delete' if b.get('what') == 'delete' else 'message'
             todo = [k for k, d in dec.items() if d['action'] == want and not d.get('done')]
-            prog.update(running=True, cancel=False); log = ''
+            prog.update(running=True, cancel=False, done=0, total=len(todo)); verb = 'Deleting' if want == 'delete' else 'Sending'
             for i, k in enumerate(todo):
-                if prog['cancel']: log += 'Stopped. %d not done yet; press Apply again to finish them.\n' % (len(todo) - i); break
-                prog['text'] = log + 'Working %d of %d…' % (i + 1, len(todo)); time.sleep(1.0); log += 'ok   %s\n' % dec[k]['name']
+                prog.update(text='%s %d of %d' % (verb, i + 1, len(todo)), done=i); time.sleep(1.0)
                 dec[k]['done'] = ('sent ' if want == 'message' else 'deleted ') + time.strftime('%F %T')
             prog['running'] = False
-            return self.out(log + 'Done.', 'text/plain')
+            return self.out('%s %d of %d.' % ('Deleted' if want == 'delete' else 'Sent', len(todo), len(todo)), 'text/plain')
         self.out({'error': 'not found'}, code=404)
 
 ThreadingHTTPServer(('127.0.0.1', PORT), H).serve_forever()

@@ -65,19 +65,21 @@ const ok = (name) => console.log("ok  ", name);
     assert.equal(await pg.locator("#rows .row").count(), 2);
     assert.equal(await pg.textContent("#delbtn"), "Delete contacts (2)", "recap shows the delete button with the count");
     assert.ok(!(await pg.isDisabled("#sendbtn")), "Send is never disabled");
+    assert.deepEqual(await pg.$$eval("#recap .acts button", bs => bs.map(b => b.textContent)), ["Send messages (0)", "Export contacts to delete (2)", "Delete contacts (2)"], "order: send, export with a count, delete; no test button");
     await pg.click("#sendbtn"); await pg.waitForFunction(() => /No texts left/.test(document.querySelector("#dry").textContent));
     assert.ok(await pg.evaluate(() => { const r = document.querySelector("#dry").getBoundingClientRect(), b = document.querySelector("#sendbtn").getBoundingClientRect(); return r.top - b.bottom < 120; }), "the answer shows right under the buttons");
     await pg.click("#expbtn"); await pg.waitForFunction(() => /contacts-to-delete\.csv/.test(document.querySelector("#dry").textContent));
     await pg.click("#delbtn");
-    await pg.waitForSelector("#cancelbtn", { state: "visible" });
-    assert.match(await pg.textContent("#dry"), /Working 1 of 2/, "progress shows while deleting");
-    await pg.click("#cancelbtn");
-    await pg.waitForFunction(() => /Stopped/.test(document.querySelector("#dry").textContent), null, { timeout: 5000 });
-    assert.ok(!(await pg.isVisible("#cancelbtn")), "stop button hides when done");
+    await pg.waitForSelector("#prog", { state: "visible" });
+    assert.match(await pg.textContent("#progtext"), /Deleting 1 of 2/, "one progress line with a count");
+    assert.ok(!/Person 0000/.test(await pg.textContent("#dry")), "no names while it runs");
+    assert.equal(await pg.locator("text=Stop after this one").count(), 0, "no stop control");
+    await pg.waitForFunction(() => /^Deleted 2 of 2/.test(document.querySelector("#dry").textContent), null, { timeout: 8000 });
+    assert.ok(!(await pg.isVisible("#prog")), "the bar goes away when it's done");
     assert.ok(await pg.getAttribute("#card", "aria-live"), "card is announced to VoiceOver");
     assert.equal(await pg.getAttribute('[data-b="prev"]', "aria-label"), "Previous contact");
     assert.deepEqual(errors, []);
-    await done(); ok("dark mode, keys, undo, review, apply progress and stop, labels");
+    await done(); ok("dark mode, keys, undo, review, progress bar with a count, no stop control, labels");
   }
 }
 { const { pg, errors, done } = await page("small");   // deciding the last contact opens the recap by itself
