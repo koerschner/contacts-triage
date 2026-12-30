@@ -723,6 +723,44 @@ func settleMerge(_ ids: [String], keep: String, decision: J?) {
     saveDec(d)
 }
 
+/// Asks macOS whether this app may control Messages (and, with ask, shows the permission prompt if it hasn't been
+/// answered). Messages has to be running for the check, so it's opened in the background if needed.
+func messagesPermission(ask: Bool) -> OSStatus {
+    if ProcessInfo.processInfo.environment["TRIAGE_FAKE_SEND"] != nil { return noErr }
+    if NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MobileSMS").isEmpty, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.MobileSMS") {
+        let cfg = NSWorkspace.OpenConfiguration(); cfg.activates = false; cfg.hides = true
+        let done = DispatchSemaphore(value: 0); NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in done.signal() }; _ = done.wait(timeout: .now() + 10)
+        Thread.sleep(forTimeInterval: 1)
+    }
+    let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.MobileSMS")
+    return AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, ask)
+}
+let MESSAGES_NOT_ALLOWED = "Contacts Triage isn't allowed to control Messages. Allow it in System Settings › Privacy & Security › Automation › Contacts Triage › Messages, then press the button again."
+func openAutomationSettings() { DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!) } }
+
+/// The user's own Messages address (the one they send iMessages from), for "Send me a test".
+func ownHandle() -> String? {
+    if let h = ProcessInfo.processInfo.environment["TRIAGE_SELF_HANDLE"] { return h }   // tests only
+    if let db = try? DB(MESSAGES_DB), let r = try? db.rows("select account from message where is_from_me = 1 and service = 'iMessage' and account is not null and account != '' order by date desc limit 1"),
+       let a = r.first?["account"] as? String, a.count > 2 { return String(a.dropFirst(2)) }   // "P:+1555…" or "E:name@…"
+    if let me = try? store.unifiedMeContactWithKeys(toFetch: [CNContactPhoneNumbersKey, CNContactEmailAddressesKey].map { $0 as CNKeyDescriptor }) {
+        return me.phoneNumbers.first?.value.stringValue ?? (me.emailAddresses.first?.value as String?)
+    }
+    return nil
+}
+
+/// "Send me a test": one text to the user's own address through the same path as the real send. Changes no decision.
+func sendTest() -> String {
+    guard let me = ownHandle() else { return "Couldn't find your own number or email in Messages or on your card in Contacts." }
+    let perm = messagesPermission(ask: true)
+    if perm == OSStatus(NOT_ALLOWED) { openAutomationSettings(); return MESSAGES_NOT_ALLOWED }
+    var res = sendMessage(me, "Contacts Triage test", "iMessage")
+    if !res.0 && res.2 != NOT_ALLOWED { res = sendMessage(me, "Contacts Triage test", "SMS") }
+    diag("send test -> \(res.0 ? "ok" : "failed \(res.2) \(res.1)")")
+    if res.2 == NOT_ALLOWED { openAutomationSettings(); return MESSAGES_NOT_ALLOWED }
+    return res.0 ? "Sent a test to you (\(me)). Check Messages." : "The test didn't send: \(res.1)"
+}
+
 let progressLock = NSLock()
 var applying = false, cancelApply = false, progressText = ""
 func setProgress(_ t: String) { progressLock.lock(); progressText = t; progressLock.unlock() }
@@ -753,6 +791,11 @@ func applyPlan(_ what: String) -> String {
         go = a.runModal() == .alertSecondButtonReturn
     } }
     if !go { return "Cancelled." }
+    if sending {
+        let perm = messagesPermission(ask: true)
+        diag("messages permission: \(perm)")
+        if perm == OSStatus(NOT_ALLOWED) { openAutomationSettings(); return MESSAGES_NOT_ALLOWED }
+    }
     if !sending {
         do {
             let (f, c) = try exportDeletes()
@@ -782,7 +825,7 @@ func applyPlan(_ what: String) -> String {
             }
             if res.2 == NOT_ALLOWED {
                 blocked = true; notDone += 1
-                o += "Contacts Triage isn't allowed to control Messages (System Settings › Privacy & Security › Automation).\n"
+                o += MESSAGES_NOT_ALLOWED + "\n"; openAutomationSettings()
                 continue
             }
             if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
@@ -956,7 +999,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
                  return (Data("Saved \(n) contacts to delete in \((f as NSString).abbreviatingWithTildeInPath).".utf8), "text/plain", 200) }
             catch { return (Data("Couldn't save the file: \(error.localizedDescription)".utf8), "text/plain", 200) }
         case ("POST", "/api/log"):
-            diag("page error: \(b["msg"] as? String ?? "?")")
+            diag("page: \(b["msg"] as? String ?? "?")")
             return (json(["ok": true]), "application/json", 200)
         case ("GET", "/api/merges"):
             return (json(mergeProposals()), "application/json", 200)
@@ -985,7 +1028,9 @@ final class Scheme: NSObject, WKURLSchemeHandler {
             return (json(["ok": go]), "application/json", 200)
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
-            return (Data(applyPlan(b["what"] as? String == "delete" ? "delete" : "send").utf8), "text/plain", 200)
+            let what = b["what"] as? String
+            if what == "test" { return (Data(sendTest().utf8), "text/plain", 200) }
+            return (Data(applyPlan(what == "delete" ? "delete" : "send").utf8), "text/plain", 200)
         case ("POST", "/api/decision"):
             var d = loadDec()
             guard let id = b["id"] as? String else { return (json(["error": "no id"]), "application/json", 400) }

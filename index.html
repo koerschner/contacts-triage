@@ -166,7 +166,7 @@
 <section id="review"><div class="in">
   <div id="rvbanner"></div>
   <div id="recap" style="display:none">
-    <div class="acts"><button id="sendbtn" class="act pri"></button><button id="delbtn" class="act"></button><button id="expbtn" class="act"></button></div></div>
+    <div class="acts"><button id="sendbtn" class="act pri"></button><button id="delbtn" class="act"></button><button id="expbtn" class="act"></button><button id="testbtn" class="act">Send me a test</button></div></div>
   <div class="tabs" id="tabs"></div>
   <p class="note" id="rvnote"></p>
   <div id="rows"></div>
@@ -352,9 +352,8 @@ function review() {
   if (APP && !STATIC) {   // the recap: counts and the three actions
     const pend = a => Object.entries(dec).filter(([id, d]) => byId[id] && d.action === a && !/^(sent|deleted)/.test(d.done || '')).length;
     const ns = pend('message'), nd = pend('delete');
-    $('#sendbtn').textContent = `Send messages (${ns})`; $('#sendbtn').disabled = !ns;
-    $('#delbtn').textContent = `Delete contacts (${nd})`; $('#delbtn').disabled = !nd;
-    $('#expbtn').textContent = 'Export contacts to delete'; $('#expbtn').disabled = !nd;
+    $('#sendbtn').textContent = `Send messages (${ns})`; $('#delbtn').textContent = `Delete contacts (${nd})`;
+    $('#expbtn').textContent = 'Export contacts to delete';   // never disabled: a press always answers, even if it's "nothing left"
   }
   const groups = {message:[], delete:[], keep:[], done:[]};
   const finished = d => /^(sent|deleted)/.test(d.done || '');
@@ -435,13 +434,14 @@ document.addEventListener('click', async e => {
 window.appSetDefault = m => { DEFAULT = m; if (DATA) DATA.message = m; if (!document.body.classList.contains('rv') && !editing) render(); };
 window.appUndo = () => { const a = document.activeElement; if (a && a.tagName === 'INPUT') document.execCommand('undo'); else if (!editing && cards.length) undo(); };
 async function applyNow(what) {   // the Mac app asks for confirmation natively, then works through the list; poll its progress
-  document.querySelectorAll('.act').forEach(b => b.disabled = true); $('#dry').textContent = '';
+  if (applyNow.busy) return; applyNow.busy = true;
+  $('#dry').textContent = what === 'send' ? 'Sending…' : what === 'test' ? 'Sending a test to you…' : 'Deleting…'; $('#dry').scrollIntoView({block: 'nearest'});
   const poll = setInterval(() => fetch('/api/progress').then(r => r.json()).then(p => {
     if (p.running) { $('#cancelbtn').style.display = ''; $('#dry').textContent = p.text; } }).catch(() => {}), 500);
   const x = await fetch('/api/apply', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({what})}).then(r => r.text()).catch(e => 'Failed: ' + e);
-  clearInterval(poll); $('#cancelbtn').style.display = 'none'; $('#cancelbtn').textContent = 'Stop after this one';
+  clearInterval(poll); applyNow.busy = false; $('#cancelbtn').style.display = 'none'; $('#cancelbtn').textContent = 'Stop after this one';
   const [d, nd] = await Promise.all([fetch('/api/cards').then(r => r.json()), fetch('/api/decisions').then(r => r.json())]);
-  cards = d.cards; byId = {}; cards.forEach(c => byId[c.id] = c); dec = nd; review(); $('#dry').textContent = x;
+  cards = d.cards; byId = {}; cards.forEach(c => byId[c.id] = c); dec = nd; review(); $('#dry').textContent = x; $('#dry').scrollIntoView({block: 'nearest'});
 }
 function historyBanner() {
   if (DATA && DATA.decisionsError) return `<div class="banner" role="alert">${esc(DATA.decisionsError)}</div>`;
@@ -457,6 +457,7 @@ document.addEventListener('click', e => {
   else if (t.dataset.t) { tab = t.dataset.t; review(); }
   else if (t.dataset.a !== undefined && t.closest('.row')) { const id = t.closest('.row').dataset.id; setDec(id, t.dataset.a, t.dataset.a === 'message' ? defaultFor(byId[id]) : undefined); }
   else if (t.id === 'sendbtn') applyNow('send');
+  else if (t.id === 'testbtn') applyNow('test');
   else if (t.id === 'delbtn') applyNow('delete');
   else if (t.id === 'expbtn') { $('#dry').textContent = 'Saving…'; fetch('/api/export-deletes', {method:'POST'}).then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.id === 'cancelbtn') { t.textContent = 'Stopping…'; post('/api/cancel', {}); }
@@ -648,6 +649,9 @@ document.addEventListener('click', e => {
 });
 
 // A Mac runner marks the page (see page() in triage.py); the public site isn't marked, so it shows the landing page.
+if (APP) { $('#recap').append($('#cancelbtn').parentNode, $('#dry')); $('#dry').style.whiteSpace = 'pre-wrap'; }
+// Every button press is logged to the macOS log (the app's diagnostics), so a press that seems to do nothing can be traced.
+if (APP) document.addEventListener('click', e => { const b = e.target.closest && e.target.closest('button'); if (b) fetch('/api/log', {method: 'POST', body: JSON.stringify({msg: `click ${b.id || b.dataset.b || b.dataset.a || b.textContent.trim().slice(0, 30)}`})}).catch(() => {}); }, true);
 const okJson = r => r.ok ? r.json() : r.json().then(j => Promise.reject(j.error || r.statusText), () => Promise.reject(r.statusText));
 if (document.body.hasAttribute('data-runner')) {
   $('#card').innerHTML = '<div class="done"><h1>Reading your contacts…</h1></div>'; $('footer').style.display = 'none';
