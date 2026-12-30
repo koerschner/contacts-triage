@@ -104,6 +104,13 @@ const ok = (name) => console.log("ok  ", name);
   assert.match(await pg.textContent("#count"), /of 4/, "4 cards left after 2 merges");
   assert.match(await pg.textContent("#count"), /1 \/ 4 done/, "the disagreeing group's card is undecided again");
   assert.deepEqual(errors, []); await done(); ok("merge page: no decisions shown, every Merge live, merge all, then the queue"); }
+{ const { pg, errors, done } = await page("undelivered");   // texts Messages couldn't deliver have their own tab
+  await pg.waitForSelector("#nm"); await pg.keyboard.press("r");
+  assert.match(await pg.textContent("#tabs"), /Not delivered 1/); assert.equal(await pg.textContent("#sendbtn"), "Send messages (0)", "not delivered isn't queued again");
+  await pg.click('[data-t="undelivered"]');
+  assert.match(await pg.textContent("#rows"), /Person 00001[\s\S]*not delivered/);
+  assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/undelivered.png` });
+  await done(); ok("not delivered texts: own tab, not resent"); }
 { const { pg, errors, done } = await page("nohistory");
   await pg.waitForSelector("#nm");
   assert.equal(await pg.textContent(".banner"), "Turn on message history");

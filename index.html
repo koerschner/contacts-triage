@@ -230,7 +230,7 @@ function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('o
 
 function header() {
   const live = Object.entries(dec).filter(([id]) => byId[id]), n = live.length;
-  const v = live.map(([, d]) => d).filter(d => !/^(sent|deleted)/.test(d.done || ''));
+  const v = live.map(([, d]) => d).filter(d => !/^(sent|deleted|not delivered)/.test(d.done || ''));
   $('#bar i').style.width = (cards.length ? 100 * n / cards.length : 0) + '%';
   const l = list(), i = l.findIndex(c => c.id === cur);
   $('#count').textContent = (i >= 0 ? `${i + 1} of ${l.length} · ` : '') + `${n} / ${cards.length} done`;
@@ -351,16 +351,17 @@ async function undo() {
 function review() {
   header(); $('#rvbanner').innerHTML = historyBanner();
   if (APP && !STATIC) {   // the recap: counts and the three actions
-    const pend = a => Object.entries(dec).filter(([id, d]) => byId[id] && d.action === a && !/^(sent|deleted)/.test(d.done || '')).length;
+    const pend = a => Object.entries(dec).filter(([id, d]) => byId[id] && d.action === a && !/^(sent|deleted|not delivered)/.test(d.done || '')).length;
     const ns = pend('message'), nd = pend('delete');
     $('#sendbtn').textContent = `Send messages (${ns})`; $('#delbtn').textContent = `Delete contacts (${nd})`;
     $('#expbtn').textContent = `Export contacts to delete (${nd})`;   // never disabled: a press always answers, even if it's "nothing left"
   }
-  const groups = {message:[], delete:[], keep:[], done:[]};
-  const finished = d => /^(sent|deleted)/.test(d.done || '');
-  Object.entries(dec).sort((a,b) => b[1].ts - a[1].ts).forEach(([id,d]) => finished(d) ? groups.done.push([byId[id] || {id, name: d.name, phones: [], emails: []}, d]) : byId[id] && groups[d.action].push([byId[id], d]));
-  const labels = {message:'Messages to send', delete:'Contacts to delete', keep:'Kept silently', done:'Done'};
-  if (!groups.done.length) delete labels.done; if (tab === 'done' && !labels.done) tab = 'message';
+  const groups = {message:[], delete:[], keep:[], undelivered:[], done:[]};
+  const finished = d => /^(sent|deleted)/.test(d.done || ''), undelivered = d => /^not delivered/.test(d.done || '');
+  Object.entries(dec).sort((a,b) => b[1].ts - a[1].ts).forEach(([id,d]) => { const c = byId[id] || {id, name: d.name, phones: [], emails: []};
+    undelivered(d) ? groups.undelivered.push([c, d]) : finished(d) ? groups.done.push([c, d]) : byId[id] && groups[d.action].push([c, d]); });
+  const labels = {message:'Messages to send', delete:'Contacts to delete', keep:'Kept silently', undelivered:'Not delivered', done:'Done'};
+  for (const k of ['undelivered', 'done']) if (!groups[k].length) { delete labels[k]; if (tab === k) tab = 'message'; }
   $('#tabs').innerHTML = Object.keys(labels).map(k => `<button class="${tab===k?'on':''}" data-t="${k}">${labels[k]} ${groups[k].length}</button>`).join('') +
     `<span style="flex:1"></span><span style="color:var(--dim);font-size:13px">${cards.length - Object.keys(dec).filter(id => byId[id]).length} not reviewed</span>`;
   $('#rvnote').style.display = STATIC ? '' : 'none';   // no helper lines in the Mac app (Nathan, 2026-12-29)
@@ -370,12 +371,12 @@ function review() {
   const handle = c => c.to ? `${c.to.handle} · ${c.to.service === 'auto' ? 'iMessage or SMS' : c.to.service}` : (c.phones[0]?.number || c.emails[0] || '');
   const hasWa = c => (c.threads && c.threads.wa) || c.wa;
   $('#rows').innerHTML = groups[tab].map(([c,d]) => `<div class="row" data-id="${esc(c.id)}">
-      <span class="n" title="${esc(c.name)}">${esc(c.name)}</span><span class="h" title="${esc(handle(c))}">${esc(handle(c))}</span>${d.done ? `<span class="done-tag ${/^failed/.test(d.done) ? 'fail' : ''}" title="${esc(d.done)}">${esc(d.done.split(' ')[0])}</span>` : ''}
-      ${tab==='message' ? `<input value="${esc(d.message)}">` : `<span class="x">${esc(tab==='done' ? (d.action === 'message' ? d.message : '') : c.summary || c.who || '')}</span>`}
+      <span class="n" title="${esc(c.name)}">${esc(c.name)}</span><span class="h" title="${esc(handle(c))}">${esc(handle(c))}</span>${d.done ? `<span class="done-tag ${/^(failed|not delivered)/.test(d.done) ? 'fail' : ''}" title="${esc(d.done)}">${esc(/^not delivered/.test(d.done) ? 'not delivered' : d.done.split(' ')[0])}</span>` : ''}
+      ${tab==='message' ? `<input value="${esc(d.message)}">` : `<span class="x">${esc(tab==='done' || tab==='undelivered' ? (d.action === 'message' ? d.message : '') : c.summary || c.who || '')}</span>`}
       ${tab==='message' && hasWa(c) && c.to && !c.to.handle.includes('@') ? `<a style="color:var(--dim);font-size:12px" target="_blank" rel="noreferrer" href="https://wa.me/${c.to.handle.replace(/\D/g,'')}?text=${encodeURIComponent(d.message)}">open in WhatsApp</a>` : ''}
       ${tab==='message' && (TOUCH || STATIC) && c.to ? `<a style="color:var(--live);font-size:13px" data-sent="${esc(c.id)}" href="sms:${esc(c.to.handle)}&body=${encodeURIComponent(d.message)}">send now</a>` : ''}
-      ${tab==='done' ? '' : tab!=='keep' ? '<button data-a="keep">keep silently</button>' : `<button data-a="message">text</button><button data-a="delete">delete</button>`}
-      ${tab==='done' ? '' : '<button data-a="">clear</button>'}</div>`).join('') || '';
+      ${tab==='done' || tab==='undelivered' ? '' : tab!=='keep' ? '<button data-a="keep">keep silently</button>' : `<button data-a="message">text</button><button data-a="delete">delete</button>`}
+      ${tab==='done' || tab==='undelivered' ? '' : '<button data-a="">clear</button>'}</div>`).join('') || '';
 }
 async function setDec(id, action, message) {
   const c = byId[id]; dec = (await post('/api/decision', {id, action: action || null, message, name:c.name})).decisions; review();

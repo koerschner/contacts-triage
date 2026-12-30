@@ -392,7 +392,49 @@ func markDone(_ id: String, _ text: String, deleted: Bool = false) {
     saveDec(d)
     if deleted { var data = loadCards(); data["cards"] = (data["cards"] as? [J] ?? []).filter { $0["id"] as? String != id }; saveCards(data) }
 }
-func isDone(_ e: J) -> Bool { let t = e["done"] as? String ?? ""; return t.hasPrefix("sent") || t.hasPrefix("deleted") }
+func isDone(_ e: J) -> Bool { let t = e["done"] as? String ?? ""; return t.hasPrefix("sent") || t.hasPrefix("deleted") || t.hasPrefix("not delivered") }
+
+/// Delivery check, for past sends as well as new ones (run at launch and after each send). A text marked sent counts as
+/// not delivered when every message this Mac sent to that person (any of their numbers or emails) since then failed in
+/// Messages. If a later one got through (for example resent as SMS from Messages), it's marked sent again. Not delivered
+/// texts leave the send queue: nothing is ever resent on its own. Returns the contacts newly marked not delivered.
+@discardableResult
+func checkDelivery() -> [String] {
+    guard let db = try? DB(MESSAGES_DB) else { return [] }
+    let dec = loadDec(), cards = cardIndex()
+    var targets: [(id: String, t: Double, stamp: String, keys: Set<String>, undelivered: Bool)] = []
+    for (id, v) in dec {
+        guard let e = v as? J, e["action"] as? String == "message", let c = cards[id] else { continue }
+        let done = e["done"] as? String ?? ""
+        let sent = done.hasPrefix("sent "), und = done.hasPrefix("not delivered ")
+        guard sent || und else { continue }
+        let stamp = String(done.dropFirst(sent ? 5 : 14).prefix(19))
+        guard let t = stampFmt.date(from: stamp)?.timeIntervalSince1970 else { continue }
+        var keys = Set<String>()
+        for p in c["phones"] as? [J] ?? [] { let n = nphone(p["number"] as? String); if !n.isEmpty { keys.insert(n) } }
+        for em in c["emails"] as? [String] ?? [] { keys.insert(em.lowercased()) }
+        if let h = (c["to"] as? J)?["handle"] as? String { keys.insert(h.contains("@") ? h.lowercased() : nphone(h)) }
+        targets.append((id, t, stamp, keys, und))
+    }
+    guard let first = targets.map({ $0.t }).min() else { return [] }
+    var msgs = [String: [(t: Double, error: Int)]]()
+    try? db.each("select h.id handle, m.error, m.date from message m join handle h on h.ROWID = m.handle_id where m.is_from_me = 1 and m.date >= \(Int64((first - APPLE - 5) * 1e9))") { r in
+        let hd = str(r["handle"]) ?? "", key = hd.contains("@") ? hd.lowercased() : nphone(hd)
+        guard let d = num(r["date"]) else { return }
+        msgs[key, default: []].append(((d > 1e12 ? d / 1e9 : d) + APPLE, Int(num(r["error"]) ?? 0)))
+    }
+    var newly: [String] = []
+    for x in targets {
+        let ms = x.keys.flatMap { msgs[$0] ?? [] }.filter { $0.t >= x.t - 5 }
+        guard !ms.isEmpty else { continue }   // not in Messages yet: leave it
+        let delivered = ms.contains { $0.error == 0 }
+        if !delivered && !x.undelivered {
+            markDone(x.id, "not delivered \(x.stamp) (Messages error \(ms.first { $0.error != 0 }!.error))"); newly.append(x.id)
+        } else if delivered && x.undelivered { markDone(x.id, "sent \(x.stamp), delivered later") }
+    }
+    if !newly.isEmpty { diag("delivery check: \(newly.count) not delivered") }
+    return newly
+}
 
 struct Plan { var sends: [(J, String)] = [], noNumber: [J] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0 }
 
@@ -852,20 +894,13 @@ func applyPlan(_ what: String) -> String {
             if r.0 { markDeletedInExport(c["id"] as! String, when) }
         }
     }
-    // Messages accepts a text before it's delivered. A few seconds later, look in Messages for any text from this batch
-    // that failed (for example "Not Delivered" to a number without iMessage) and count it as not sent.
-    if sending && !sentTo.isEmpty, let db = try? DB(MESSAGES_DB) {
+    // Messages accepts a text before it's delivered. A few seconds later, check Messages for texts from this batch that failed.
+    if sending && !sentTo.isEmpty {
         Thread.sleep(forTimeInterval: Double(ProcessInfo.processInfo.environment["TRIAGE_DELIVERY_WAIT"] ?? "") ?? 10)
-        let since = Int64((batchStart.timeIntervalSince1970 - APPLE - 5) * 1e9)
-        let rows = (try? db.rows("select h.id handle, m.error from message m join handle h on h.ROWID = m.handle_id where m.is_from_me = 1 and m.error != 0 and m.date >= \(since)")) ?? []
-        var undelivered = Set<String>()
-        for r in rows {
-            let hd = str(r["handle"]) ?? ""; let key = hd.contains("@") ? hd.lowercased() : nphone(hd)
-            guard let c = sentTo[key], undelivered.insert(c["id"] as! String).inserted else { continue }
-            markDone(c["id"] as! String, "failed \(now()): not delivered (Messages error \(num(r["error"]).map { Int($0) } ?? 0))")
-            o += "FAIL \(c["name"] as! String) not delivered\n"
-        }
-        if !undelivered.isEmpty { okCount -= undelivered.count; failReasons["not delivered by Messages (try them as SMS in Messages, or check the number)", default: 0] += undelivered.count }
+        let batch = Set(sentTo.values.map { $0["id"] as! String })
+        let undelivered = checkDelivery().filter { batch.contains($0) }
+        for id in undelivered { o += "FAIL \(cardIndex()[id]?["name"] as? String ?? id) not delivered\n" }
+        if !undelivered.isEmpty { okCount -= undelivered.count; failReasons["not delivered (see Not delivered below)", default: 0] += undelivered.count }
     }
     lastApplyLog = o + (stopped() && notDone > 0 ? "\nStopped. \(notDone) not done." : "\nDone.")
     o.split(separator: "\n").forEach { diag("\(what): \($0)") }
@@ -1174,6 +1209,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
                     let cards = try scan()
                     let out: J = ["generated": ISO8601DateFormatter().string(from: Date()), "message": DEFAULT_MESSAGE, "history": historyAvailable, "cards": cards]
                     saveCards(out)
+                    checkDelivery()
                 } catch { scanError = "Couldn't read Contacts: \(error.localizedDescription)" }
                 scanned.signal()
                 DispatchQueue.main.async { if !historyAvailable { self.askFullDiskAccess() } }
@@ -1345,7 +1381,13 @@ if CommandLine.arguments.contains("--self-test") {
             let keepDB = MESSAGES_DB; MESSAGES_DB = fake; setenv("TRIAGE_DELIVERY_WAIT", "0", 1)
             queue(others[1]["id"] as! String, "message", "hi"); let sum = applyPlan("send")
             MESSAGES_DB = keepDB
-            check("an undelivered text is counted and recorded as not sent", (sum.hasPrefix("Sent 0 of 1") && sum.contains("not delivered") && ((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").contains("not delivered (Messages error 22)"), sum))
+            check("an undelivered text is counted and recorded as not sent", (sum.hasPrefix("Sent 0 of 1") && sum.contains("not delivered") && ((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").hasPrefix("not delivered ") && ((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").contains("(Messages error 22)"), sum))
+            check("a text not delivered leaves the send queue", (applyPlan("send").contains("No texts left"), ""))
+            // a later message that got through (resent as SMS in Messages) turns it back into sent
+            var h2: OpaquePointer?; sqlite3_open(fake, &h2)
+            sqlite3_exec(h2, "insert into message values (2, 1, 1, 0, \(Int64((Date().timeIntervalSince1970 - APPLE + 2) * 1e9)));", nil, nil, nil); sqlite3_close(h2)
+            MESSAGES_DB = fake; checkDelivery(); MESSAGES_DB = keepDB
+            check("a later delivered resend counts as sent", (((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").contains("delivered later"), ""))
         }
         check("deleted contact stays in the export, marked deleted", ((readCSV(DELETES_CSV).first { $0["Contact ID"] == n.identifier }?["Status"] ?? "").hasPrefix("deleted "), ""))
         check("deleted is recorded in the decisions file", ((readCSV(DECISIONS_CSV).first { $0["Contact ID"] == n.identifier }?["Done"] ?? "").hasPrefix("deleted "), ""))

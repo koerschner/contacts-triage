@@ -7,7 +7,7 @@ from pathlib import Path
 
 PORT, MODE = int(sys.argv[1]), sys.argv[2]
 HTML = (Path(__file__).resolve().parents[2] / 'index.html').read_text().replace('<body>', '<body data-runner data-app>', 1)
-N = {'normal': 30, 'small': 3, 'dups': 6, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
+N = {'normal': 30, 'small': 3, 'dups': 6, 'undelivered': 3, 'nohistory': 30, 'empty': 0, 'error': 0, 'huge': 20000}[MODE]
 CLS = ['live', 'warm', 'stale', 'dead']
 now = time.time()
 cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name='Person', last_name='%05d' % i, job='', company=False,
@@ -18,6 +18,9 @@ cards = [dict(id='C%d:ABPerson' % i, name='Person %05d' % i, org='', first_name=
 data = dict(generated='2026-12-29T00:00:00', message='Happy holidays, {first name}!', history=MODE != 'nohistory', cards=cards)
 dec, prog, lock = {}, dict(running=False, text='', cancel=False, done=0, total=0), threading.Lock()
 groups = []
+if MODE == 'undelivered':   # one text sent, one not delivered by Messages
+    dec.update({cards[0]['id']: dict(action='message', name='a', message='hi', ts=1, done='sent 2026-12-30 12:29:01 via iMessage'),
+                cards[1]['id']: dict(action='message', name='b', message='hi', ts=2, done='not delivered 2026-12-30 12:29:02 (Messages error 22)')})
 if MODE == 'dups':   # two duplicate pairs: 0+1 (decisions agree), 2+3 (keep vs delete: a conflict)
     for a, b in ((0, 1), (2, 3)): cards[b]['phones'] = cards[a]['phones']; groups.append([cards[a]['id'], cards[b]['id']])
     dec.update({cards[0]['id']: dict(action='keep', name='a', message='', ts=1), cards[1]['id']: dict(action='keep', name='b', message='', ts=2),
