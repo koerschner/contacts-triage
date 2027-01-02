@@ -55,3 +55,11 @@ Claude Opus, assisting Nathan:
 > ## Privacy
 >
 > Everything stays on your Mac. The app makes no network requests; it reads your Contacts, and with Full Disk Access your Messages, WhatsApp and call history, read-only. The only changes are the edits, texts and deletions you confirm, and the two CSV files.
+>
+> ## Updates and bugs
+>
+> For a new version, download the DMG again from https://koerschner.com/closer-circle/ and replace the app in Applications; your decisions stay in `~/Documents/Closer Circle`. Report bugs at https://github.com/koerschner/closer-circle/issues.
+>
+> ## Licence
+>
+> MIT. See [LICENSE](LICENSE).
