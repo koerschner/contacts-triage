@@ -1,4 +1,4 @@
-# Runs a shipped Contacts Triage DMG on an Intel Mac (for checking the Intel half from an Apple silicon Mac without Rosetta). Manual only.
+# Runs a shipped Closer Circle DMG on an Intel Mac (for checking the Intel half from an Apple silicon Mac without Rosetta). Manual only.
 name: Intel check
 on:
   workflow_dispatch:
@@ -16,9 +16,9 @@ jobs:
           curl -fsSL "${{ inputs.dmg_url }}" -o app.dmg
           spctl -a -vv -t open --context context:primary-signature app.dmg
           hdiutil attach -nobrowse -mountpoint /tmp/ct app.dmg
-          BIN="/tmp/ct/Contacts Triage.app/Contents/MacOS/ContactsTriage"
+          BIN="/tmp/ct/Closer Circle.app/Contents/MacOS/CloserCircle"
           lipo -archs "$BIN"
-          spctl -a -vv -t exec "/tmp/ct/Contacts Triage.app"
+          spctl -a -vv -t exec "/tmp/ct/Closer Circle.app"
           arch -x86_64 "$BIN" --version
           # A CI runner can't answer the Contacts prompt, so the scan may wait or fail; it must not crash in the first 30 s.
           TRIAGE_DIR=$RUNNER_TEMP arch -x86_64 "$BIN" --scan > scan.log 2>&1 & pid=$!

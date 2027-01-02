@@ -71,7 +71,7 @@ class Smoke(unittest.TestCase):
 
     def test_help_and_version(self):
         self.assertIn('apply --execute', self.run_cli('--help').stdout)
-        self.assertRegex(self.run_cli('--version').stdout, r'contacts-triage \d')
+        self.assertRegex(self.run_cli('--version').stdout, r'closer-circle \d')
 
     def test_scan_serve_and_dry_run(self):
         cmd = [TRIAGE] if not TRIAGE.endswith('.py') else [sys.executable, TRIAGE]
@@ -106,7 +106,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-APP_BIN = os.path.join(ROOT, 'mac/build/Contacts Triage.app/Contents/MacOS/ContactsTriage')
+APP_BIN = os.path.join(ROOT, 'mac/build/Closer Circle.app/Contents/MacOS/CloserCircle')
 
 
 @unittest.skipUnless(os.path.exists(APP_BIN), 'Mac app not built (mac/build.sh)')

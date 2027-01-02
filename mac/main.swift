@@ -1,7 +1,8 @@
-// Contacts Triage.app: the Mac app version of triage.py. It shows the same page (index.html) in a window, reads
+// Closer Circle.app: the Mac app version of triage.py. It shows the same page (index.html) in a window, reads
 // Contacts through Apple's Contacts framework (so macOS asks for Contacts permission), reads Messages, WhatsApp and
 // call history read-only when it has Full Disk Access, and only sends or deletes after a native confirmation.
-// Decisions live in ~/Library/Application Support/Contacts Triage/ in the same format as triage.py.
+// Decisions live in ~/Documents/Closer Circle/ (two CSV files). The bundle id stays com.koerschner.contacts-triage from
+// before the rename, so macOS keeps its permissions and saved settings.
 import Cocoa
 import Contacts
 import SQLite3
@@ -303,7 +304,19 @@ func scan() throws -> [J] {
 // MARK: - the app's two plain-text files: the decisions (written live, read back to resume) and the contacts to delete
 
 let lock = NSLock()
-let FILES = ProcessInfo.processInfo.environment["TRIAGE_FILES"] ?? HOME + "/Documents/Contacts Triage"
+/// Moves the folder from before the rename (~/Documents/Contacts Triage) to the new name, once, if the new one doesn't exist.
+@discardableResult
+func migrateFolder(from old: String, to new: String) -> Bool {
+    var dir: ObjCBool = false
+    guard fm.fileExists(atPath: old, isDirectory: &dir), dir.boolValue, !fm.fileExists(atPath: new) else { return false }
+    do { try fm.moveItem(atPath: old, toPath: new); return true } catch { return false }
+}
+let FILES: String = {
+    if let f = ProcessInfo.processInfo.environment["TRIAGE_FILES"] { return f }
+    let new = HOME + "/Documents/Closer Circle"
+    migrateFolder(from: HOME + "/Documents/Contacts Triage", to: new)
+    return new
+}()
 /// The app's two files, each dated the day it was first written (yyyymmdd) and kept under that name after that:
 /// contact-decisions-yyyymmdd.csv (written as you go, read back to resume) and old-contacts-yyyymmdd.csv (contacts to delete).
 func datedFile(_ prefix: String) -> String {
@@ -605,7 +618,7 @@ func mergeContacts(_ ids: [String]) throws -> String {
     if ENV["TRIAGE_TEST_NO_NOTES"] == nil {
         for c in all {
             let r = runContactsScript("tell application \"Contacts\" to get note of person id \(appleScriptString(c.identifier))")
-            if !r.0 { throw NoAccess(message: r.2 == NOT_ALLOWED ? "Contacts Triage isn't allowed to use the Contacts app, which it needs to keep the notes (System Settings › Privacy & Security › Automation)." : "Couldn't read the notes on \(who)'s cards: \(r.1)") }
+            if !r.0 { throw NoAccess(message: r.2 == NOT_ALLOWED ? "Closer Circle isn't allowed to use the Contacts app, which it needs to keep the notes (System Settings › Privacy & Security › Automation)." : "Couldn't read the notes on \(who)'s cards: \(r.1)") }
             let t = r.1.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty && t != "missing value" && !notes.contains(t) { notes.append(t) }
         }
     }
@@ -777,7 +790,7 @@ func messagesPermission(ask: Bool) -> OSStatus {
     let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.MobileSMS")
     return AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, ask)
 }
-let MESSAGES_NOT_ALLOWED = "Contacts Triage isn't allowed to control Messages. Allow it in System Settings › Privacy & Security › Automation › Contacts Triage › Messages, then press the button again."
+let MESSAGES_NOT_ALLOWED = "Closer Circle isn't allowed to control Messages. Allow it in System Settings › Privacy & Security › Automation › Closer Circle › Messages, then press the button again."
 func openAutomationSettings() { DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")!) } }
 
 /// The user's own Messages address (the one they send iMessages from), for "Send me a test".
@@ -791,14 +804,14 @@ func ownHandle() -> String? {
     return nil
 }
 
-/// `ContactsTriage --send-test` (from Terminal, for verifying the send path): one text to the user's own address through the
+/// `CloserCircle --send-test` (from Terminal, for verifying the send path): one text to the user's own address through the
 /// same path as the real send. Changes no decision. Not in the interface.
 func sendTest() -> String {
     guard let me = ownHandle() else { return "Couldn't find your own number or email in Messages or on your card in Contacts." }
     let perm = messagesPermission(ask: true)
     if perm == OSStatus(NOT_ALLOWED) { openAutomationSettings(); return MESSAGES_NOT_ALLOWED }
-    var res = sendMessage(me, "Contacts Triage test", "iMessage")
-    if !res.0 && res.2 != NOT_ALLOWED { res = sendMessage(me, "Contacts Triage test", "SMS") }
+    var res = sendMessage(me, "Closer Circle test", "iMessage")
+    if !res.0 && res.2 != NOT_ALLOWED { res = sendMessage(me, "Closer Circle test", "SMS") }
     diag("send test -> \(res.0 ? "ok" : "failed \(res.2) \(res.1)")")
     if res.2 == NOT_ALLOWED { openAutomationSettings(); return MESSAGES_NOT_ALLOWED }
     return res.0 ? "Sent a test to you (\(me)). Check Messages." : "The test didn't send: \(res.1)"
@@ -948,11 +961,11 @@ func editContact(_ id: String, _ ch: J) -> (Bool, String) {
         } catch { errors.append(error as NSError) }
     }
     // Some records trip a bug in the Contacts database (error 134092) that the Contacts app itself works around,
-    // so ask the Contacts app to make the change (macOS asks once to let Contacts Triage control Contacts).
+    // so ask the Contacts app to make the change (macOS asks once to let Closer Circle control Contacts).
     if errors.isEmpty || errors.contains(where: { $0.code == 134092 }) {
         let r = editViaContactsApp(id, ch)
         if r.0 { return (true, "") }
-        if r.2 == NOT_ALLOWED { return (false, "Contacts wouldn't save this card directly, and Contacts Triage isn't allowed to ask the Contacts app (System Settings › Privacy & Security › Automation). You can edit it in the Contacts app.") }
+        if r.2 == NOT_ALLOWED { return (false, "Contacts wouldn't save this card directly, and Closer Circle isn't allowed to ask the Contacts app (System Settings › Privacy & Security › Automation). You can edit it in the Contacts app.") }
         errors.append(NSError(domain: "AppleScript", code: r.2, userInfo: [NSLocalizedDescriptionKey: r.1]))
     }
     let account = (try? store.containers(matching: CNContainer.predicateForContainerOfContact(withIdentifier: id)).first?.name) ?? nil
@@ -1185,7 +1198,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
     }
     @objc func find(_ s: Any?) { web.evaluateJavaScript("window.appFind && appFind()") }
     @objc func undoAction(_ s: Any?) { web.evaluateJavaScript("window.appUndo && appUndo()") }
-    @objc func help(_ s: Any?) { NSWorkspace.shared.open(URL(string: "https://koerschner.com/contacts-triage/")!) }
+    @objc func help(_ s: Any?) { NSWorkspace.shared.open(URL(string: "https://koerschner.com/closer-circle/")!) }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         buildMenu()
@@ -1194,7 +1207,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         let web = WebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = self; web.uiDelegate = self
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Contacts Triage"; window.contentView = web; window.center(); window.setFrameAutosaveName("main")
+        window.title = "Closer Circle"; window.contentView = web; window.center(); window.setFrameAutosaveName("main")
         window.contentMinSize = NSSize(width: 520, height: 520); window.tabbingMode = .disallowed
         self.web = web; web.pageZoom = CGFloat(UserDefaults.standard.double(forKey: "zoom").nonZero ?? 1)
         scheme.window = window
@@ -1226,7 +1239,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
 
     func denied() {
         let a = NSAlert()
-        a.messageText = "Contacts Triage needs access to your contacts"
+        a.messageText = "Closer Circle needs access to your contacts"
         a.addButton(withTitle: "Open Settings"); a.addButton(withTitle: "Quit")
         if a.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Contacts")!) }
         NSApp.terminate(nil)
@@ -1260,15 +1273,15 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         let main = NSMenu()
         let appItem = NSMenuItem(); main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Contacts Triage", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(withTitle: "About Closer Circle", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(openSettings(_:)), keyEquivalent: ",").target = self
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide Contacts Triage", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Hide Closer Circle", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h").keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Contacts Triage", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit Closer Circle", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         let fileItem = NSMenuItem(); main.addItem(fileItem)
         let file = NSMenu(title: "File")
@@ -1304,30 +1317,41 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         winItem.submenu = win; NSApp.windowsMenu = win
         let helpItem = NSMenuItem(); main.addItem(helpItem)
         let helpMenu = NSMenu(title: "Help")
-        helpMenu.addItem(withTitle: "Contacts Triage Help", action: #selector(help(_:)), keyEquivalent: "?").target = self
+        helpMenu.addItem(withTitle: "Closer Circle Help", action: #selector(help(_:)), keyEquivalent: "?").target = self
         helpItem.submenu = helpMenu; NSApp.helpMenu = helpMenu
         NSApp.mainMenu = main
     }
 }
 
-// `ContactsTriage --scan` (from Terminal): scan, print the counts and the decisions file, and exit. Used by tests.
+// `CloserCircle --scan` (from Terminal): scan, print the counts and the decisions file, and exit. Used by tests.
 if CommandLine.arguments.contains("--send-test") { print(sendTest()); exit(0) }
 if CommandLine.arguments.contains("--version") {
-    print("Contacts Triage", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"); exit(0)
+    print("Closer Circle", Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"); exit(0)
 }
-// `ContactsTriage --self-test` (from Terminal): adds a throwaway contact, edits it and deletes it with the app's own code.
+// `CloserCircle --self-test` (from Terminal): adds a throwaway contact, edits it and deletes it with the app's own code.
 if CommandLine.arguments.contains("--self-test") {
-    let n = CNMutableContact(); n.givenName = "zz self-test"; n.familyName = "contacts triage"
+    let n = CNMutableContact(); n.givenName = "zz self-test"; n.familyName = "closer circle"
     n.phoneNumbers = [CNLabeledValue(label: CNLabelPhoneNumberMobile, value: CNPhoneNumber(stringValue: "+1 408 555 0100"))]
     let add = CNSaveRequest(); add.add(n, toContainerWithIdentifier: nil)
     do { try store.execute(add) } catch { print("FAIL add:", error); exit(1) }
     var failed = false
+    do {   // the folder from before the rename moves across once, and never over an existing one
+        let t = NSTemporaryDirectory() + "cc-mig-\(getpid())", old = t + "/Contacts Triage", new = t + "/Closer Circle"
+        try? fm.removeItem(atPath: t); try? fm.createDirectory(atPath: old, withIntermediateDirectories: true)
+        try? "x".write(toFile: old + "/contact-decisions-20261229.csv", atomically: true, encoding: .utf8)
+        let moved = migrateFolder(from: old, to: new)
+        let ok1 = moved && fm.fileExists(atPath: new + "/contact-decisions-20261229.csv") && !fm.fileExists(atPath: old)
+        try? fm.createDirectory(atPath: old, withIntermediateDirectories: true)
+        let ok2 = !migrateFolder(from: old, to: new) && fm.fileExists(atPath: old)
+        print((ok1 && ok2 ? "ok  " : "FAIL") + " old folder moves to the new name once, never over an existing one"); if !(ok1 && ok2) { failed = true }
+        try? fm.removeItem(atPath: t)
+    }
     func mkPlain(_ name: String) -> (String, String) {
         let c = CNMutableContact(); c.givenName = name; let r = CNSaveRequest()
         r.add(c, toContainerWithIdentifier: (try? store.containers(matching: nil))?.first { $0.type == .local }?.identifier); try? store.execute(r); return (c.identifier, name)
     }
     func check(_ name: String, _ r: (Bool, String)) { print(r.0 ? "ok  " : "FAIL", name, r.1); if !r.0 { failed = true } }
-    check("edit names", editContact(n.identifier, ["first_name": "Zz Self-Test", "last_name": "Contacts Triage"]))
+    check("edit names", editContact(n.identifier, ["first_name": "Zz Self-Test", "last_name": "Closer Circle"]))
     check("edit phones and emails", editContact(n.identifier, ["phones": ["+1-408-555-0101", "+1 408 555 0102"], "emails": ["zz@example.com"], "org": ""]))
     let back = try? store.unifiedContact(withIdentifier: n.identifier, keysToFetch: fetchKeys)
     check("saved values read back", (back?.givenName == "Zz Self-Test" && back?.phoneNumbers.count == 2 && back?.emailAddresses.first?.value == "zz@example.com", ""))

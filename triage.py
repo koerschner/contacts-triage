@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contacts triage for macOS: swipe through your contacts, keep the live ones (and text them), delete the dead ones.
+"""Closer Circle for macOS: swipe through your contacts, keep the live ones (and text them), delete the dead ones.
 
   python3 triage.py                      scan your Mac and open the swipe app at http://127.0.0.1:4191
   python3 triage.py --message "Hi!"      same, with a different default text
@@ -12,13 +12,13 @@ Everything stays on your Mac. The scan only reads Contacts, Messages (iMessage/S
 call history. Swiping only records decisions. Nothing is sent or deleted until you run `apply --execute`,
 which first saves a vCard backup of every contact. No dependencies beyond the Python that ships with macOS.
 """
-__version__ = '0.6.12'
+__version__ = '0.7.0'
 import collections, datetime, glob, json, os, re, socket, sqlite3, subprocess, sys, threading, time, webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.realpath(__file__))   # realpath: Homebrew runs it through a symlink in bin/
 HOME = os.path.expanduser('~')
-STATE = os.environ.get('TRIAGE_DIR') or os.path.join(HOME, '.contacts-triage')
+STATE = os.environ.get('TRIAGE_DIR') or os.path.join(HOME, '.closer-circle')
 PORT = int(os.environ.get('TRIAGE_PORT') or 4191)   # 4190 is on the browsers' blocked-port list
 APPLE = 978307200    # seconds from 1970 to Apple's 2001 epoch
 YEAR = 365.25 * 86400
@@ -392,7 +392,7 @@ def apply():
 
 if __name__ == '__main__':
     if ARGS[:1] in (['-h'], ['--help']): print(__doc__.strip())
-    elif ARGS[:1] == ['--version']: print('contacts-triage', __version__)
+    elif ARGS[:1] == ['--version']: print('closer-circle', __version__)
     elif ARGS[:1] == ['apply']: apply()
     else:
         if sys.platform != 'darwin': sys.exit('This reads macOS Contacts and Messages, so it only runs on a Mac.')

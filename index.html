@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0b0b0c" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
-<title>Contacts Triage</title>
+<title>Closer Circle</title>
 <style>
   :root { --bg:#0b0b0c; --fg:#f2f2f0; --dim:#8a8a86; --faint:#2a2a2c; --line:#1c1c1e;
           --live:#5fd08a; --warm:#e6c45a; --stale:#d98b4a; --dead:#d9584f; --biz:#7aa7e0; --btn:#18181a; --code:#141416; }
@@ -155,8 +155,8 @@
   <p class="note">On a Mac: in Contacts, select all (⌘A) and choose File › Export › Export vCard.</p>
   <div class="sec">Want to see when you last talked to each person?</div>
   <p class="note">An iPhone doesn't let any app or website read your messages. Your Mac can: this one command shows each contact with your last iMessages, SMS, WhatsApp and calls, all read on your Mac, and can send the texts and delete contacts for you.</p>
-  <div class="cmd"><code id="cmd">mkdir contacts-triage && cd contacts-triage && curl -fsSLO https://raw.githubusercontent.com/koerschner/contacts-triage/main/triage.py -O https://raw.githubusercontent.com/koerschner/contacts-triage/main/index.html && python3 triage.py</code><button id="copycmd">Copy</button></div>
-  <p class="note">Give Terminal Full Disk Access first (System Settings › Privacy &amp; Security). <a href="https://github.com/koerschner/contacts-triage">Read the code</a>.</p>
+  <div class="cmd"><code id="cmd">mkdir closer-circle && cd closer-circle && curl -fsSLO https://raw.githubusercontent.com/koerschner/closer-circle/main/triage.py -O https://raw.githubusercontent.com/koerschner/closer-circle/main/index.html && python3 triage.py</code><button id="copycmd">Copy</button></div>
+  <p class="note">Give Terminal Full Disk Access first (System Settings › Privacy &amp; Security). <a href="https://github.com/koerschner/closer-circle">Read the code</a>.</p>
 </div></section>
 <section id="merge"><div class="in">
   <div class="mhead"><h1 id="mtitle"></h1><span class="sp"></span><button id="mergeall" class="act pri"></button><button id="mergedone" class="act">Continue</button></div>
@@ -538,7 +538,7 @@ const TOUCH = matchMedia('(pointer:coarse)').matches;
 // ---- Static mode (no Mac server behind the page, e.g. the public website): an iPhone .vcf parsed in the browser, or the demo deck.
 // Decisions live in this browser only (localStorage per file); nothing is uploaded.
 const APP = document.body.hasAttribute('data-app');
-if (APP) window.addEventListener('error', e => fetch('/api/log', {method: 'POST', body: JSON.stringify({msg: String(e.message) + ' @' + e.lineno})}).catch(() => {}));   // the Mac app (Contacts Triage.app) serves the page
+if (APP) window.addEventListener('error', e => fetch('/api/log', {method: 'POST', body: JSON.stringify({msg: String(e.message) + ' @' + e.lineno})}).catch(() => {}));   // the Mac app (Closer Circle.app) serves the page
 let STATIC = null;   // null when a Mac runner serves the page; else {key, raw: {id: vcard text}}
 async function localApi(u, b) {
   if (u === '/api/decision') {
