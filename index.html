@@ -377,6 +377,8 @@ function review() {
       ${tab==='message' && (TOUCH || STATIC) && c.to ? `<a style="color:var(--live);font-size:13px" data-sent="${esc(c.id)}" href="sms:${esc(c.to.handle)}&body=${encodeURIComponent(d.message)}">send now</a>` : ''}
       ${tab==='done' || tab==='undelivered' ? '' : tab!=='keep' ? '<button data-a="keep">keep silently</button>' : `<button data-a="message">text</button><button data-a="delete">delete</button>`}
       ${tab==='done' || tab==='undelivered' ? '' : '<button data-a="">clear</button>'}</div>`).join('') || '';
+  if (tab === 'undelivered' && APP) { const n = groups.undelivered.filter(([c]) => byId[c.id]).length;
+    $('#rows').insertAdjacentHTML('afterbegin', `<div style="margin:0 0 12px"><button id="retrybtn" class="act">Resend as SMS (${n})</button></div>`); }
 }
 async function setDec(id, action, message) {
   const c = byId[id]; dec = (await post('/api/decision', {id, action: action || null, message, name:c.name})).decisions; review();
@@ -437,7 +439,7 @@ window.appSetDefault = m => { DEFAULT = m; if (DATA) DATA.message = m; if (!docu
 window.appUndo = () => { const a = document.activeElement; if (a && a.tagName === 'INPUT') document.execCommand('undo'); else if (!editing && cards.length) undo(); };
 async function applyNow(what) {   // the Mac app asks for confirmation natively, then works through the list; poll its progress
   if (applyNow.busy) return; applyNow.busy = true;
-  $('#dry').textContent = what === 'send' ? 'Sending…' : 'Deleting…'; $('#dry').scrollIntoView({block: 'nearest'});
+  $('#dry').textContent = what === 'send' ? 'Sending…' : what === 'retry' ? 'Resending…' : 'Deleting…'; $('#dry').scrollIntoView({block: 'nearest'});
   const poll = setInterval(() => fetch('/api/progress').then(r => r.json()).then(p => {
     if (p.running && p.total) { $('#prog').style.display = ''; $('#progbar').max = p.total; $('#progbar').value = p.done; $('#progtext').textContent = p.text; $('#dry').textContent = ''; } }).catch(() => {}), 500);
   const x = await fetch('/api/apply', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({what})}).then(r => r.text()).catch(e => 'Failed: ' + e);
@@ -459,6 +461,7 @@ document.addEventListener('click', e => {
   else if (t.dataset.t) { tab = t.dataset.t; review(); }
   else if (t.dataset.a !== undefined && t.closest('.row')) { const id = t.closest('.row').dataset.id; setDec(id, t.dataset.a, t.dataset.a === 'message' ? defaultFor(byId[id]) : undefined); }
   else if (t.id === 'sendbtn') applyNow('send');
+  else if (t.id === 'retrybtn') applyNow('retry');
   else if (t.id === 'delbtn') applyNow('delete');
   else if (t.id === 'expbtn') { $('#dry').textContent = 'Saving…'; fetch('/api/export-deletes', {method:'POST'}).then(r => r.text()).then(x => $('#dry').textContent = x); }
   else if (t.dataset.settings) post('/api/open-settings', {pane: t.dataset.settings});

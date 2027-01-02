@@ -73,6 +73,10 @@ class H(BaseHTTPRequestHandler):
         if p == '/api/cancel': prog['cancel'] = True; return self.out({'ok': True})
         if p in ('/api/open-settings', '/api/log'): return self.out({'ok': True})
         if p == '/api/export-deletes': return self.out('Saved %d contacts to delete in ~/Documents/Closer Circle/contacts-to-delete.csv.' % sum(d['action'] == 'delete' for d in dec.values()), 'text/plain')
+        if p == '/api/apply' and b.get('what') == 'retry':
+            ks = [k for k, d in dec.items() if d.get('done', '').startswith('not delivered')]
+            for k in ks: dec[k]['done'] = 'sent %s via SMS' % time.strftime('%F %T')
+            return self.out('Resent %d of %d as SMS.' % (len(ks), len(ks)), 'text/plain')
         if p == '/api/apply' and not [k for k, d in dec.items() if d['action'] == ('delete' if b.get('what') == 'delete' else 'message') and not d.get('done')]:
             return self.out('No texts left to send.' if b.get('what') != 'delete' else 'No contacts left to delete.', 'text/plain')
         if p == '/api/apply':

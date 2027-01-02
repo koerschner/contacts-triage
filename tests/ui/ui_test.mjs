@@ -109,8 +109,11 @@ const ok = (name) => console.log("ok  ", name);
   assert.match(await pg.textContent("#tabs"), /Not delivered 1/); assert.equal(await pg.textContent("#sendbtn"), "Send messages (0)", "not delivered isn't queued again");
   await pg.click('[data-t="undelivered"]');
   assert.match(await pg.textContent("#rows"), /Person 00001[\s\S]*not delivered/);
+  assert.equal(await pg.textContent("#retrybtn"), "Resend as SMS (1)");
+  await pg.click("#retrybtn"); await pg.waitForFunction(() => /Resent 1 of 1 as SMS/.test(document.querySelector("#dry").textContent));
+  assert.doesNotMatch(await pg.textContent("#tabs"), /Not delivered/, "the tab goes away once resent");
   assert.deepEqual(errors, []); if (shots) await pg.screenshot({ path: `${shots}/undelivered.png` });
-  await done(); ok("not delivered texts: own tab, not resent"); }
+  await done(); ok("not delivered texts: own tab, Resend as SMS"); }
 { const { pg, errors, done } = await page("nohistory");
   await pg.waitForSelector("#nm");
   assert.equal(await pg.textContent(".banner"), "Turn on message history");

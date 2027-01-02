@@ -449,13 +449,16 @@ func checkDelivery() -> [String] {
     return newly
 }
 
-struct Plan { var sends: [(J, String)] = [], noNumber: [J] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0 }
+struct Plan { var sends: [(J, String)] = [], retries: [(J, String)] = [], noNumber: [J] = [], deletes: [J] = [], keeps: [J] = [], total = 0, decided = 0 }
 
 func makePlan() -> Plan {
     let cards = cardIndex(), dec = loadDec()
     var p = Plan(); p.total = cards.count; p.decided = dec.count
     var seen = Set<String>()
     let items = dec.compactMap { k, v -> (String, J)? in (v as? J).map { (k, $0) } }.sorted { (num($0.1["ts"]) ?? 0) < (num($1.1["ts"]) ?? 0) }
+    for (cid, d) in items where (d["done"] as? String ?? "").hasPrefix("not delivered") && d["action"] as? String == "message" {
+        if let c = cards[cid] { p.retries.append((c, d["message"] as? String ?? "")) }   // for "Resend as SMS"
+    }
     for (cid, d) in items where !isDone(d) {
         guard let c = cards[cid] else { continue }
         let a = d["action"] as? String
@@ -830,17 +833,21 @@ func applyPlan(_ what: String) -> String {
     applying = true; cancelApply = false; progressText = ""; progressDone = 0; progressTotal = 0; lastApplyLog = ""
     progressLock.unlock()
     defer { progressLock.lock(); applying = false; progressLock.unlock() }
-    let p = makePlan(), sending = what == "send"
-    let n = sending ? p.sends.count : p.deletes.count
+    let p = makePlan(), retry = what == "retry", sending = what == "send" || retry
+    let list = retry ? p.retries : p.sends
+    let n = sending ? list.count : p.deletes.count
     var o = ""
     var noNumber = 0
-    if sending { for c in p.noNumber { markDone(c["id"] as! String, "failed \(now()): no phone number"); o += "FAIL \(c["name"] as! String) no phone number\n"; noNumber += 1 } }
-    if n == 0 { lastApplyLog = o; return (noNumber > 0 ? "\(noNumber) couldn't be texted: no phone number.\n" : "") + (sending ? "No texts left to send." : "No contacts left to delete.") }
+    if what == "send" { for c in p.noNumber { markDone(c["id"] as! String, "failed \(now()): no phone number"); o += "FAIL \(c["name"] as! String) no phone number\n"; noNumber += 1 } }
+    if n == 0 { lastApplyLog = o; return (noNumber > 0 ? "\(noNumber) couldn't be texted: no phone number.\n" : "") + (retry ? "Nothing to resend." : sending ? "No texts left to send." : "No contacts left to delete.") }
     var savedTo = ""
     var go = ENV["TRIAGE_AUTO_CONFIRM"] != nil && ENV["TRIAGE_FAKE_SEND"] != nil   // tests only: never with real sending
     if !go { DispatchQueue.main.sync {
         let a = NSAlert(); a.alertStyle = .warning
-        if sending {
+        if retry {
+            a.messageText = "Resend \(n) text\(n == 1 ? "" : "s") as SMS?"
+            a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Resend")
+        } else if sending {
             a.messageText = "Send \(n) text\(n == 1 ? "" : "s")?"
             a.addButton(withTitle: "Cancel"); a.addButton(withTitle: "Send")
         } else {
@@ -875,15 +882,23 @@ func applyPlan(_ what: String) -> String {
     let batchStart = Date()
     var sentTo = [String: J]()   // phone digits or email -> card, to match Messages' delivery results afterwards
     if sending {
-        for (i, (c, m)) in p.sends.enumerated() {
+        for (i, (c, m)) in list.enumerated() {
             if stopped() || blocked { notDone += 1; continue }
-            setProgress("Sending \(i + 1) of \(n)", i, n)
-            let to = c["to"] as! J, h = to["handle"] as! String
+            setProgress("\(retry ? "Resending" : "Sending") \(i + 1) of \(n)", i, n)
+            var to = (c["to"] as? J) ?? [:]
+            if retry {   // SMS needs a phone number: the one used before if it was a number, else the card's first number
+                let phone = (to["handle"] as? String).flatMap { $0.contains("@") ? nil : $0 } ?? ((c["phones"] as? [J])?.first?["number"] as? String)
+                guard let ph = phone, !nphone(ph).isEmpty else {
+                    record(c, false, "not delivered \(now()) (no phone number for SMS)", "no phone number for SMS"); continue
+                }
+                to = ["handle": ph, "service": "SMS"]
+            }
+            let h = to["handle"] as! String
             let first = (c["first_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (c["name"] as? String ?? "").split(separator: " ").first.map(String.init) ?? ""
             let m = m.range(of: "{first name}", options: .caseInsensitive) == nil ? m   // a leftover placeholder is never sent as is
                 : (first.isEmpty ? m.replacingOccurrences(of: ",? *\\{first name\\}", with: "", options: [.regularExpression, .caseInsensitive]) : m.replacingOccurrences(of: "{first name}", with: first, options: .caseInsensitive))
             var res = (false, "", 0), errs: [String] = []
-            for s in ((to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) {
+            for s in (retry ? ["SMS"] : (to["service"] as! String) == "SMS" ? ["SMS", "iMessage"] : ["iMessage", "SMS"]) {
                 res = sendMessage(h, m, s); if res.0 || res.2 == NOT_ALLOWED { break }; errs.append(res.1)
             }
             if res.2 == NOT_ALLOWED {
@@ -894,7 +909,7 @@ func applyPlan(_ what: String) -> String {
             if !res.0 && errs.count == 2 && errs.allSatisfy({ $0.hasPrefix("no ") }) {
                 res.1 = "Messages has no iMessage or SMS account (sign in to iMessage, or turn on Text Message Forwarding on your iPhone)"
             } else if !res.0 { res.1 = errs.joined(separator: "; ") }
-            record(c, res.0, res.0 ? "sent \(now()) \(res.1)" : "failed \(now()): \(res.1)", res.1)
+            record(c, res.0, res.0 ? "sent \(now()) \(res.1)" : retry ? "not delivered \(now()) (SMS resend failed: \(res.1))" : "failed \(now()): \(res.1)", res.1)
             if res.0 { sentTo[h.contains("@") ? h.lowercased() : nphone(h)] = c }
             if ENV["TRIAGE_FAKE_SEND"] == nil { Thread.sleep(forTimeInterval: 1.5) }
         }
@@ -918,7 +933,7 @@ func applyPlan(_ what: String) -> String {
     lastApplyLog = o + (stopped() && notDone > 0 ? "\nStopped. \(notDone) not done." : "\nDone.")
     o.split(separator: "\n").forEach { diag("\(what): \($0)") }
     // The screen gets counts only: how many went, how many didn't and why (the names are in the decisions file).
-    var out = sending ? "Sent \(okCount) of \(n)." : "Deleted \(okCount) of \(n)\(savedTo.isEmpty ? "" : " (saved first to \(savedTo))")."
+    var out = retry ? "Resent \(okCount) of \(n) as SMS." : sending ? "Sent \(okCount) of \(n)." : "Deleted \(okCount) of \(n)\(savedTo.isEmpty ? "" : " (saved first to \(savedTo))")."
     if blocked { out += "\n" + MESSAGES_NOT_ALLOWED }
     if noNumber > 0 { failReasons["no phone number", default: 0] += noNumber }
     let failed = failReasons.filter { $0.value > 0 }
@@ -1106,7 +1121,7 @@ final class Scheme: NSObject, WKURLSchemeHandler {
         case ("POST", "/api/apply"):
             lock.unlock(); defer { lock.lock() }
             let what = b["what"] as? String
-            return (Data(applyPlan(what == "delete" ? "delete" : "send").utf8), "text/plain", 200)
+            return (Data(applyPlan(what == "delete" ? "delete" : what == "retry" ? "retry" : "send").utf8), "text/plain", 200)
         case ("POST", "/api/decision"):
             var d = loadDec()
             guard let id = b["id"] as? String else { return (json(["error": "no id"]), "application/json", 400) }
@@ -1410,6 +1425,14 @@ if CommandLine.arguments.contains("--self-test") {
             // a later message that got through (resent as SMS in Messages) turns it back into sent
             var h2: OpaquePointer?; sqlite3_open(fake, &h2)
             sqlite3_exec(h2, "insert into message values (2, 1, 1, 0, \(Int64((Date().timeIntervalSince1970 - APPLE + 2) * 1e9)));", nil, nil, nil); sqlite3_close(h2)
+            MESSAGES_DB = fake; checkDelivery(); MESSAGES_DB = keepDB
+            // "Resend as SMS": Fake 2 is not delivered; a retry goes out as SMS and is recorded
+            var dr = loadDec(); if var e = dr[others[1]["id"] as! String] as? J { e["done"] = "not delivered \(now()) (Messages error 22)"; dr[others[1]["id"] as! String] = e }; saveDec(dr)
+            check("not delivered texts are offered for SMS resend", (makePlan().retries.count == 1, ""))
+            let rsum = applyPlan("retry"); let rlog = lastApplyLog
+            check("resend as SMS sends by SMS and records it", (rsum.hasPrefix("Resent 1 of 1 as SMS") && rlog.contains("via SMS (simulated)") && ((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").hasPrefix("sent "), rsum + " | " + rlog))
+            check("nothing left to resend after", (applyPlan("retry").contains("Nothing to resend"), ""))
+            var d3 = loadDec(); if var e = d3[others[1]["id"] as! String] as? J { e["done"] = "not delivered 2026-12-30 12:00:00 (Messages error 22)"; d3[others[1]["id"] as! String] = e }; saveDec(d3)
             MESSAGES_DB = fake; checkDelivery(); MESSAGES_DB = keepDB
             check("a later delivered resend counts as sent", (((loadDec()[others[1]["id"] as! String] as? J)?["done"] as? String ?? "").contains("delivered later"), ""))
         }
