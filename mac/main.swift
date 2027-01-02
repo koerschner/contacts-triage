@@ -16,7 +16,7 @@ let APPLE = 978307200.0
 let YEAR = 365.25 * 86400
 let fm = FileManager.default
 let HOME = NSHomeDirectory()
-let BUILTIN_MESSAGE = "Happy holidays, {first name}!"
+let BUILTIN_MESSAGE = "Happy new year!"
 var DEFAULT_MESSAGE: String { UserDefaults.standard.string(forKey: "defaultMessage") ?? BUILTIN_MESSAGE }
 let store = CNContactStore()
 

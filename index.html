@@ -192,7 +192,7 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;
 // The default text; "{first name}" becomes each person's first name (or their name if there's no first name).
 const firstName = c => (c.first_name || c.first || (c.kind !== 'business' && c.name !== '(no name)' ? (c.name || '').split(' ')[0] : '') || '').trim();
 const defaultFor = c => { const f = firstName(c), m = DEFAULT || '';
-  return f ? m.replace(/\{first ?name\}/gi, f) : m.replace(/,?\s*\{first ?name\}/gi, '').trim(); };   // no first name: "Happy holidays!" 
+  return f ? m.replace(/\{first ?name\}/gi, f) : m.replace(/,?\s*\{first ?name\}/gi, '').trim(); };   // no first name: "Happy new year!" 
 let DATA, DEFAULT, cards = [], byId = {}, dec = {}, filter = 'all', cur = null, open = localStorage.open !== '0', tab = 'message', busy = false, editing = false;
 
 const post = (u, b) => STATIC ? localApi(u, b) : fetch(u, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(b)}).then(r => r.json())
@@ -656,7 +656,7 @@ const okJson = r => r.ok ? r.json() : r.json().then(j => Promise.reject(j.error 
 if (document.body.hasAttribute('data-runner')) {
   $('#card').innerHTML = '<div class="done"><h1>Reading your contacts…</h1></div>'; $('footer').style.display = 'none';
   Promise.all([fetch('/api/cards').then(okJson), fetch('/api/decisions').then(okJson)]).then(([d, x]) => {
-    DATA = d; DEFAULT = d.message || 'Happy holidays!'; cards = d.cards; cards.forEach(c => byId[c.id] = c); dec = x; render();
+    DATA = d; DEFAULT = d.message || 'Happy new year!'; cards = d.cards; cards.forEach(c => byId[c.id] = c); dec = x; render();
     loadMerges().then(m => { if (m.length) showMerges();   // duplicates first
       else if (APP && cards.length && cards.every(c => dec[c.id])) toggleReview(true); });   // everything decided already: the recap
   }).catch(e => { $('#card').innerHTML = `<div class="done"><h1>Something went wrong</h1>${esc(e)}</div>`; });
